@@ -44,7 +44,7 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
 const INTERPOSER: &str = "sl.interposer.dll";
@@ -644,14 +644,50 @@ pub(crate) struct ParallelTargets {
     pub(crate) alpha: ID3D12Resource,
     size: [u32; 2],
     format: DXGI_FORMAT,
+    last_used_ms: AtomicU64,
+    composer: Mutex<Option<crate::planes::Composer>>,
+}
+
+static PARALLEL_TARGETS: Mutex<Vec<std::sync::Arc<ParallelTargets>>> = Mutex::new(Vec::new());
+
+pub(crate) fn sweep_parallel_targets(now: u64) {
+    let Ok(mut pool) = PARALLEL_TARGETS.try_lock() else { return };
+    pool.retain(|t| std::sync::Arc::strong_count(t) > 1
+        || now.saturating_sub(t.last_used_ms.load(Relaxed)) < 30_000);
+}
+
+impl ParallelTargets {
+    /// A separately captured scene may need the same crop and color conversion
+    /// as the final picture. Its composer belongs to this exclusive lease.
+    pub(crate) fn record_scene(
+        &self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList,
+        output_space: DXGI_COLOR_SPACE_TYPE, scene: crate::planes::Plane<'_>,
+    ) -> bool {
+        let mut composer = self.composer.lock().unwrap_or_else(|e| e.into_inner());
+        if composer.is_none() {
+            *composer = crate::planes::Composer::new(&host.device).ok();
+        }
+        let Some(composer) = composer.as_mut() else { return false };
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(&self.hudless,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        }
+        let recorded = composer.record(host, list, &self.hudless, self.size, self.format, output_space, scene, &[]);
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(&self.hudless,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+        }
+        recorded
+    }
 }
 
 pub(crate) fn parallel_targets(size: [u32; 2], format: DXGI_FORMAT) -> Option<std::sync::Arc<ParallelTargets>> {
     use std::sync::Arc;
-    static POOL: Mutex<Vec<Arc<ParallelTargets>>> = Mutex::new(Vec::new());
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = PARALLEL_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crate::host::now_ms();
     pool.retain(|t| Arc::strong_count(t) > 1 || (t.size == size && t.format == format));
     if let Some(t) = pool.iter().find(|t| Arc::strong_count(t) == 1 && t.size == size && t.format == format) {
+        t.last_used_ms.store(now, Relaxed);
         return Some(t.clone());
     }
     if pool.len() >= 4 { return None; }
@@ -661,7 +697,8 @@ pub(crate) fn parallel_targets(size: [u32; 2], format: DXGI_FORMAT) -> Option<st
         Format: format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
     }, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    let t = Arc::new(ParallelTargets { hudless: make(format)?, alpha: make(DXGI_FORMAT_R8_UNORM)?, size, format });
+    let t = Arc::new(ParallelTargets { hudless: make(format)?, alpha: make(DXGI_FORMAT_R8_UNORM)?, size, format,
+        last_used_ms: AtomicU64::new(now), composer: Mutex::new(None) });
     pool.push(t.clone());
     Some(t)
 }
@@ -684,7 +721,7 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2], parallel_inputs: Option<crate::dlssfg::ForStreamline>, targets: Option<std::sync::Arc<ParallelTargets>>) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], parallel_inputs: Option<crate::dlssfg::ForStreamline>, targets: Option<std::sync::Arc<ParallelTargets>>, targets_have_alpha: bool, capture: Option<crate::hudless::Capture>) {
     if !live() {
         return;
     }
@@ -731,8 +768,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], parallel_inputs: Option
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             ];
-            let mut hudless = targets.as_ref().map(|t| abi::Resource::texture(t.hudless.as_raw(), INPUT_STATE));
-            let mut alpha = targets.as_ref().map(|t| abi::Resource::texture(t.alpha.as_raw(), INPUT_STATE));
+            let mut hudless = targets.as_ref().map(|t| &t.hudless)
+                .or_else(|| capture.as_ref().map(|c| &c.texture))
+                .map(|t| abi::Resource::texture(t.as_raw(), INPUT_STATE));
+            let mut alpha = targets.as_ref().filter(|_| targets_have_alpha)
+                .map(|t| abi::Resource::texture(t.alpha.as_raw(), INPUT_STATE));
             if parallel {
                 tags.push(abi::ResourceTag::new(hudless.as_mut().map_or(std::ptr::null_mut(), |r| r), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
                 tags.push(abi::ResourceTag::new(alpha.as_mut().map_or(std::ptr::null_mut(), |r| r), abi::BUFFER_UI_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
@@ -763,8 +803,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], parallel_inputs: Option
             if state.on {
                 // No upscaling this frame (a menu, a load): what was tagged
                 // may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+                let kinds = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_ALPHA];
+                let tags: Vec<_> = kinds[..if parallel { 4 } else { 2 }].iter().map(|&kind|
+                    abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))).collect();
                 // SAFETY: null tags.
                 unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
             }
@@ -774,7 +815,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], parallel_inputs: Option
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         if parallel {
-            state.parallel_pending = Some(Box::new((f.keep, targets)));
+            state.parallel_pending = Some(Box::new((f.keep, targets, capture)));
         } else {
             state.kept.push(f.keep);
             if state.kept.len() > 4 {

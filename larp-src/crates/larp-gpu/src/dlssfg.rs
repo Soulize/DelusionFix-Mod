@@ -1856,7 +1856,7 @@ pub(crate) fn present(
     scene_color_space: Option<u32>,
     color_space: DXGI_COLOR_SPACE_TYPE,
     plain: bool,
-    hudless: Option<ID3D12Resource>,
+    hudless: Option<crate::hudless::Capture>,
 ) -> bool {
     let input_color_space = DXGI_COLOR_SPACE_TYPE(
         scene_color_space.filter(|space| matches!(space, 0 | 1 | 12))
@@ -2002,7 +2002,8 @@ pub(crate) fn present(
     let frame_ms = clamp_step(p.step).as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
-    let hudless = if over.is_empty() { hudless } else { None };
+    let hudless_capture = if over.is_empty() { hudless } else { None };
+    let hudless = hudless_capture.as_ref().map(|capture| capture.texture.clone());
     let ran = p.run(host, |list, _| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2042,16 +2043,6 @@ pub(crate) fn present(
                 pre_len += 1;
                 for g in &pictures.generated {
                     pre_barriers[pre_len].write(transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-                    pre_len += 1;
-                }
-                // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
-                if let Some(hudless) = &hudless {
-                    pre_barriers[pre_len].write(transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    ));
                     pre_len += 1;
                 }
                 let pre_slice = std::slice::from_raw_parts(pre_barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), pre_len);
@@ -2186,14 +2177,6 @@ pub(crate) fn present(
                     post_barriers[post_len].write(transition(g, generated_from, PICTURE_REST));
                     post_len += 1;
                 }
-                if let Some(hudless) = &hudless {
-                    post_barriers[post_len].write(transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    ));
-                    post_len += 1;
-                }
                 post_barriers[post_len].write(transition(
                     &pictures.kept,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -2217,7 +2200,7 @@ pub(crate) fn present(
         true
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless_capture)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

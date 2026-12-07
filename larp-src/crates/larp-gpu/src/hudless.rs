@@ -23,12 +23,12 @@
 //! generated from the texture.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -49,9 +49,11 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 /// of a cinematic's aspect unwritten — they stay the target's clear
 /// colour on the title's picture — and the scissor of each such draw
 /// into a presented texture is kept for the present ([`take_bars`]),
-/// which repaints them on the frames generated from it. The hashes are
-/// of frames 9190/10055's captures (F7).
+/// which repaints them on the frames generated from it.
 pub(crate) const HERO_COMPOSITE: [&str; 2] = ["7affbd5bbaa830f3", "7c649c422f6208e4"];
+
+/// Captures remain readable between uses, including on Streamline's queue.
+pub(crate) const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
@@ -71,7 +73,10 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    !OFF.load(Ordering::Relaxed)
+        && (crate::dlssfg::generated_each() != 0
+            || (crate::dlssfg::parallel_asked() && crate::slfg::live()
+                && crate::dlssfg::asked_count() != 0))
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -81,24 +86,40 @@ static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// A copy of a presented texture taken in front of the interface composite.
 struct Copied {
-    id: u64,
     /// The host texture copied (its address).
     target: usize,
-    texture: ID3D12Resource,
+    capture: Capture,
+}
+
+/// A capture reserves its ring slot until the recording and every GPU
+/// consumer have released their references.
+#[derive(Clone)]
+pub(crate) struct Capture {
+    pub(crate) texture: ID3D12Resource,
+    _lease: Arc<()>,
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
 /// not presented yet, in submission order.
-static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+static HUD_PENDING: Mutex<Vec<(u64, Copied)>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+const HUD_RING: usize = 4;
+const CACHE_IDLE_MS: u64 = 30_000;
+
+struct HudlessSlot {
+    texture: ID3D12Resource,
+    lease: Weak<()>,
+    last_used_ms: u64,
+}
 
 /// The textures the copies go to in turn (a present reads one while later
 /// lists may already be recorded), with their size and format.
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    slots: Vec<HudlessSlot>,
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -128,7 +149,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(crate) const CARD_COPY: &str = "layer: frame generation's copy of the colour without the interface";
+/// What the card's time in the copy [`before_target_draw`] records goes
+/// under (`crate::cardzones`): the draw behind it takes a mark of its own.
+pub(crate) const CARD_COPY: &str =
+    "layer: frame generation's copy of the colour without the interface";
 
 /// Before a draw of `pipeline` into `target` alone (no depth), with frame
 /// generation: if `target` is a texture the title presents ([`SHOWN`]) and
@@ -205,24 +229,31 @@ pub(crate) fn before_target_draw(
         }
         return;
     };
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some(copy) = hudless_texture(texture) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
-    // the draw's own preparation finds it in.
+    // the draw uses (`before_shown_target` runs inside `if ran` after `prepare`
+    // and before the draw call; `targets_used` emits no barriers for
+    // title-owned presented textures, so `layout_now` is unchanged).
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-    // SAFETY: an open list; the source is in a copy-source layout in it,
-    // ours is a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    // SAFETY: an open list; the source is in a copy-source layout in it.
+    // Our leased texture has no outstanding consumer; same size, one level,
+    // formats of one family. Restore a read state before another queue uses it.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.list.CopyResource(&copy.texture, texture);
+        list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
+    }
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-    list.keep(&copy);
+    list.keep(&copy.texture);
+    list.hold(Box::new(copy.clone()));
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    pending.retain(|(recorded, _)| id.saturating_sub(*recorded) < 16);
+    pending.push((id, Copied { target: shown, capture: copy }));
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -246,7 +277,7 @@ pub(crate) fn before_target_draw(
 /// texture `shown` (its address): its scissor, under which a cinematic's
 /// aspect leaves the bars unwritten, is kept for the present
 /// ([`take_bars`]).
-fn hero_scissor(shown: usize, scissors: &[RECT]) {
+pub(crate) fn hero_scissor(shown: usize, scissors: &[RECT]) {
     if scissors.is_empty() {
         return;
     }
@@ -345,39 +376,17 @@ fn complement(scissors: &[RECT], size: [u32; 2]) -> Vec<RECT> {
             let xr = r.right.min(cut.right);
             let yt = r.top.max(cut.top);
             let yb = r.bottom.min(cut.bottom);
-            // What of `r` the cut does not cover: the full-height strips
-            // beside it, and the strips above and below it between them.
             if cut.left > r.left {
-                next.push(RECT {
-                    left: r.left,
-                    top: r.top,
-                    right: xl,
-                    bottom: r.bottom,
-                });
+                next.push(RECT { left: r.left, top: r.top, right: xl, bottom: r.bottom });
             }
             if cut.right < r.right {
-                next.push(RECT {
-                    left: xr,
-                    top: r.top,
-                    right: r.right,
-                    bottom: r.bottom,
-                });
+                next.push(RECT { left: xr, top: r.top, right: r.right, bottom: r.bottom });
             }
             if yt > r.top {
-                next.push(RECT {
-                    left: xl,
-                    top: r.top,
-                    right: xr,
-                    bottom: yt,
-                });
+                next.push(RECT { left: xl, top: r.top, right: xr, bottom: yt });
             }
             if yb < r.bottom {
-                next.push(RECT {
-                    left: xl,
-                    top: yb,
-                    right: xr,
-                    bottom: r.bottom,
-                });
+                next.push(RECT { left: xl, top: yb, right: xr, bottom: r.bottom });
             }
         }
         if next.len() > 256 {
@@ -389,12 +398,9 @@ fn complement(scissors: &[RECT], size: [u32; 2]) -> Vec<RECT> {
     free
 }
 
-/// One of the four textures the colour without the interface is copied to
-/// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
-/// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+/// Reuse an unleased capture texture, or allocate one more on demand
+/// up to HUD_RING. A capture can reserve a slot across several submissions.
+fn hudless_texture(target: &ID3D12Resource) -> Option<Capture> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -416,35 +422,47 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let mut slot = lock(&HUD_TEXTURES);
-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+    let now = crate::host::now_ms();
+    let mut pool = lock(&HUD_TEXTURES);
+    if pool.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+        // Outstanding captures keep both the old resource and their lease.
+        *pool = Some(HudlessTextures { size, format: format.0, slots: Vec::with_capacity(HUD_RING) });
+    }
+    let slots = &mut pool.as_mut()?.slots;
+    let index = if let Some(index) = slots.iter().position(|slot| slot.lease.strong_count() == 0) {
+        index
+    } else if slots.len() < HUD_RING {
         let mut ours = desc;
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
-            .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
-    }
-    let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
-    let pending = lock(&HUD_PENDING);
-    let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+        let texture = crate::dlssfg::texture(&ours, REST)?;
+        slots.push(HudlessSlot { texture, lease: Weak::new(), last_used_ms: now });
+        slots.len() - 1
+    } else {
+        HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
+        return None;
     };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
-        }
+    // Reserve before releasing the pool lock: concurrent recording cannot
+    // choose the same texture while a list or a GPU consumer holds the lease.
+    let selected = &mut slots[index];
+    let lease = Arc::new(());
+    selected.lease = Arc::downgrade(&lease);
+    selected.last_used_ms = now;
+    Some(Capture { texture: selected.texture.clone(), _lease: lease })
+}
+
+/// Called by the host's existing once-a-second idle resource sweep.
+/// Busy captures are never reclaimed, and capture recording never waits on
+/// a sweep for the submission lock.
+pub(crate) fn sweep_idle(now: u64) {
+    let Ok(mut pool) = HUD_TEXTURES.try_lock() else { return };
+    if let Some(pool) = pool.as_mut() {
+        pool.slots.retain(|slot| {
+            slot.lease.strong_count() != 0
+                || now.saturating_sub(slot.last_used_ms) < CACHE_IDLE_MS
+        });
     }
-    drop((pending, submitted));
-    HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
-    None
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -455,8 +473,7 @@ pub(crate) fn submitted(id: u64) {
     }
     let copied = {
         let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
+        take_pending(&mut pending, id)
     };
     if let Some(copied) = copied {
         let mut submitted = lock(&HUD_SUBMITTED);
@@ -467,19 +484,54 @@ pub(crate) fn submitted(id: u64) {
     }
 }
 
+fn take_pending<T>(pending: &mut Vec<(u64, T)>, id: u64) -> Option<T> {
+    let at = pending.iter().position(|(recorded, _)| *recorded == id)?;
+    Some(pending.swap_remove(at).1)
+}
+
+/// A list reset or destruction discards its unsubmitted copy. Release the
+/// pending lease too, so abandoned recordings cannot fill the capture ring.
+pub(crate) fn discard_recording(id: u64) {
+    if id != 0 {
+        let _ = take_pending(&mut lock(&HUD_PENDING), id);
+    }
+}
+
+/// The pending recording is released on reset or destruction of its list.
+pub(crate) struct Recording(AtomicU64);
+
+impl Recording {
+    pub(crate) const fn new() -> Self { Self(AtomicU64::new(0)) }
+
+    pub(crate) fn set(&self, id: u64) {
+        discard_recording(self.0.swap(id, Ordering::Relaxed));
+    }
+
+    pub(crate) fn get(&self) -> u64 { self.0.load(Ordering::Relaxed) }
+
+    pub(crate) fn take(&self) -> u64 { self.0.swap(0, Ordering::Relaxed) }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) { discard_recording(self.take()); }
+}
+
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Capture> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
-    let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
+    let first = {
+        let mut submitted = lock(&HUD_SUBMITTED);
+        let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+        submitted.retain(|c| c.target != shown_addr);
+        first
+    };
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
@@ -506,5 +558,63 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    first.map(|c| c.capture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discarded_recording_releases_its_capture_lease() {
+        let abandoned = Arc::new(());
+        let abandoned_lease = Arc::downgrade(&abandoned);
+        let submitted = Arc::new(());
+        let submitted_lease = Arc::downgrade(&submitted);
+        let mut pending = vec![(1, abandoned), (2, submitted)];
+
+        let submitted = take_pending(&mut pending, 2).unwrap();
+        drop(take_pending(&mut pending, 1));
+        assert_eq!(abandoned_lease.strong_count(), 0);
+        assert_eq!(submitted_lease.strong_count(), 1);
+        assert!(take_pending(&mut pending, 1).is_none());
+        assert!(pending.is_empty());
+
+        drop(submitted);
+        assert_eq!(submitted_lease.strong_count(), 0);
+    }
+
+    #[test]
+    fn complement_finds_cinematic_bars_and_ignores_full_scissor() {
+        let full = [RECT { left: 0, top: 0, right: 3840, bottom: 2160 }];
+        assert!(complement(&full, [3840, 2160]).is_empty());
+
+        let letterbox = [RECT { left: 0, top: 104, right: 3840, bottom: 2056 }];
+        assert_eq!(
+            complement(&letterbox, [3840, 2160]),
+            vec![
+                RECT { left: 0, top: 0, right: 3840, bottom: 104 },
+                RECT { left: 0, top: 2056, right: 3840, bottom: 2160 },
+            ]
+        );
+    }
+
+    #[test]
+    fn hero_scissor_and_take_bars_drain_per_target() {
+        let target_a = 0x1111_0001usize;
+        let target_b = 0x2222_0002usize;
+        hero_scissor(target_a, &[RECT { left: 0, top: 24, right: 1280, bottom: 696 }]);
+        hero_scissor(target_b, &[RECT { left: 0, top: 0, right: 1280, bottom: 720 }]);
+
+        assert_eq!(
+            take_bars(target_a, [1280, 720]),
+            vec![
+                RECT { left: 0, top: 0, right: 1280, bottom: 24 },
+                RECT { left: 0, top: 696, right: 1280, bottom: 720 },
+            ]
+        );
+        // Drained on first take_bars.
+        assert!(take_bars(target_a, [1280, 720]).is_empty());
+        assert!(take_bars(target_b, [1280, 720]).is_empty());
+    }
 }

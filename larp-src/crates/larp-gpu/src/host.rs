@@ -804,6 +804,8 @@ fn sweep() {
             crate::resource::trim_placed();
         }
     }
+    crate::hudless::sweep_idle(now);
+    crate::slfg::sweep_parallel_targets(now);
     crate::shadow::let_go_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -2414,7 +2416,7 @@ pub(crate) struct HostList {
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
-    hudless: std::sync::atomic::AtomicU64,
+    hudless: crate::hudless::Recording,
     parallel_inputs: Mutex<Option<crate::dlssfg::Inputs>>,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
@@ -6710,7 +6712,7 @@ impl Host {
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
-                hudless: std::sync::atomic::AtomicU64::new(0),
+                hudless: crate::hudless::Recording::new(),
                 parallel_inputs: Mutex::new(None),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
@@ -10790,7 +10792,7 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
+        crate::hudless::discard_recording(self.take_hudless());
         self.parallel_inputs.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
@@ -11224,12 +11226,12 @@ impl HostList {
     /// A hudless copy of the colour without the interface was recorded into the list
     /// (`crate::hudless` `before_target_draw`): its id, taken at the submission.
     pub(crate) fn mark_hudless(&self, id: u64) {
-        self.hudless.store(id, Ordering::Relaxed);
+        self.hudless.set(id);
     }
 
     /// The hudless copy the list recorded, if any.
     pub(crate) fn hudless(&self) -> u64 {
-        self.hudless.load(Ordering::Relaxed)
+        self.hudless.get()
     }
 
     /// As [`HostList::hudless`], taken.
@@ -11244,7 +11246,7 @@ impl HostList {
     }
 
     pub(crate) fn take_hudless(&self) -> u64 {
-        self.hudless.swap(0, Ordering::Relaxed)
+        self.hudless.take()
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -13668,10 +13670,10 @@ impl Host {
         let parallel = crate::dlssfg::parallel_asked();
         // Take the actual submitted recording once per presentation attempt,
         // even when a later format or swap-chain operation fails.
-        let mut parallel_inputs = if parallel {
+        let (mut parallel_inputs, mut parallel_capture) = if parallel {
             let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-            crate::dlssfg::take_parallel_inputs()
-        } else { None };
+            (crate::dlssfg::take_parallel_inputs(), crate::hudless::presented(&scene.texture.texture))
+        } else { (None, None) };
         struct Attempt(bool);
         impl Drop for Attempt {
             fn drop(&mut self) {
@@ -13823,7 +13825,7 @@ impl Host {
             .collect();
         // The frame's colour without the interface (`crate::hudless`), consumed
         // once per present and shared with the active frame generation path.
-        let hudless = crate::hudless::presented(&shown.texture);
+        let hudless = if parallel { parallel_capture.take() } else { crate::hudless::presented(&shown.texture) };
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
@@ -13907,6 +13909,8 @@ impl Host {
                 list.CopyResource(&back, texture);
             }
             let mut targets = None;
+            let mut targets_have_alpha = false;
+            let mut direct_capture = None;
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 let base = crate::planes::Plane {
@@ -13930,10 +13934,50 @@ impl Host {
                     targets = None;
                     composed = composer.record(self, list, &back, [width, height], format, color_space, base, &overlays);
                 }
+                targets_have_alpha = targets.is_some();
                 if let Some(t) = &targets { copy.hold(Box::new(t.clone())); }
                 if !composed {
                     copy.close();
                     return None;
+                }
+            }
+            // A single-plane title can embed UI directly in the presented
+            // texture. Lease its pre-UI capture through the SDK's read fence.
+            // Where color conversion or scaling is needed, use the same
+            // composition parameters as the final picture.
+            if parallel && streamline && crate::dlssfg::asked_count() != 0
+                && targets.is_none()
+            {
+                if let Some(bare) = hudless.as_ref().filter(|_| over.is_empty()) {
+                    let bare_desc = bare.texture.GetDesc();
+                    if whole && bare_desc.Format == format
+                        && (bare_desc.Width, bare_desc.Height) == (u64::from(width), height)
+                    {
+                        direct_capture = Some(bare.clone());
+                    } else if let (Some(view), Some(target)) = (crate::planes::view(&bare_desc),
+                        crate::slfg::parallel_targets([width, height], format))
+                    {
+                        list.ResourceBarrier(&[transition(&bare.texture, crate::hudless::REST,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                        let recorded = target.record_scene(self, list, color_space, crate::planes::Plane {
+                            texture: &bare.texture, format: view, placement: scene.placement, color_space: scene_color_space,
+                        });
+                        list.ResourceBarrier(&[transition(&bare.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            crate::hudless::REST)]);
+                        copy.hold(Box::new(bare.clone()));
+                        copy.hold(Box::new(target.clone()));
+                        if recorded { targets = Some(target); }
+                    }
+                } else if !over.is_empty() {
+                    // MRT can be unavailable on a format or with multiple
+                    // overlays. Keep the scene-only output with a null UI tag.
+                    if let (Some(view), Some(target)) = (viewed, crate::slfg::parallel_targets([width, height], format)) {
+                        let recorded = target.record_scene(self, list, color_space, crate::planes::Plane {
+                            texture, format: view, placement: scene.placement, color_space: scene_color_space,
+                        });
+                        copy.hold(Box::new(target.clone()));
+                        if recorded { targets = Some(target); }
+                    }
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -14000,7 +14044,8 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 if streamline {
-                    crate::slfg::before_present(reflex_frame, [width, height], inputs.take(), targets.take());
+                    crate::slfg::before_present(reflex_frame, [width, height], inputs.take(), targets.take(),
+                        targets_have_alpha, direct_capture.take());
                 }
                 if parallel { crate::reflex::parallel_present_begin(reflex_frame); }
                 let called = std::time::Instant::now();
