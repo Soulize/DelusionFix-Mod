@@ -590,8 +590,9 @@ struct InputCopies {
 }
 
 /// A frame's inputs, from its dispatch to its present.
-struct Inputs {
+pub(crate) struct Inputs {
     copies: Arc<InputCopies>,
+    compute_fence: u64,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -710,11 +711,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         slot.sets.clear();
         slot.next = 0;
     }
-    let skodar = skodar_asked();
-    let count = if skodar { COPY_SETS } else { 1 };
+    let immutable = skodar_asked() || parallel_asked();
+    let count = if immutable { COPY_SETS } else { 1 };
     for offset in 0..slot.sets.len() {
         let at = (slot.next + offset) % slot.sets.len();
-        if !skodar || Arc::strong_count(&slot.sets[at]) == 1 {
+        if !immutable || Arc::strong_count(&slot.sets[at]) == 1 {
             slot.next = (at + 1) % count;
             return Some(slot.sets[at].clone());
         }
@@ -789,6 +790,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
         copies,
+        compute_fence: 0,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -801,6 +803,11 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
+    if parallel_asked() {
+        // The actual host recording travels with detached and split lists.
+        list.set_parallel_inputs(inputs);
+        return;
+    }
     let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list recorded again without having been submitted, and lists the
@@ -856,6 +863,22 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
     assert_eq!(take_pending(&mut pending, 1), None);
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
+}
+
+/// Called under the host submission lock after the recording's GPU signal.
+pub(crate) fn publish_parallel_inputs(mut inputs: Inputs, compute_fence: u64) {
+    inputs.compute_fence = compute_fence;
+    let mut submitted = held(&SUBMITTED);
+    inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+    *submitted = Some(inputs);
+}
+
+pub(crate) fn take_parallel_inputs() -> Option<Inputs> {
+    held(&SUBMITTED).take()
+}
+
+pub(crate) fn reset_streamline_history() {
+    *held(&SL_EARLIER) = None;
 }
 
 /// The title's camera as DLSS Ray Reconstruction takes it (`crate::dlss`),
@@ -926,15 +949,18 @@ impl View {
         }
         // Whichever way round the record has them (the title swaps the
         // dispatch's two when its depth is inverted).
+        if [camera.near, camera.far, planes[0], planes[1]].iter().any(|plane| plane.is_nan()) {
+            return None;
+        }
         let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
         let fov = f64::from(camera.fov_degrees).to_radians();
         let aspect = f64::from(camera.aspect);
-        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+        if !(near > 0.0 && near.is_finite() && far > near && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
         let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+        let close = |a: f64, b: f64| a == b || (a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-3 * a.abs().max(b.abs()));
         if !(close(near, least) && close(far, most) && close(fov, f64::from(fov_given))) {
             return None;
         }
@@ -954,14 +980,16 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if depth_inverted {
+        let (a, b) = if far.is_infinite() {
+            if depth_inverted { (0.0, near) } else { (-1.0, -near) }
+        } else if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
         };
         let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
         let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
-        Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32 })
+        Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far.min(f32::MAX as f64) as f32, fov: fov as f32, aspect: aspect as f32 })
     }
 
     /// This camera's clip space to `other`'s.
@@ -2532,6 +2560,7 @@ pub(crate) fn asked_count() -> u32 {
 /// A frame's inputs for Streamline's frame generation: the copies of its
 /// depth and motion vectors and what its constants are made of.
 pub(crate) struct ForStreamline {
+    pub compute_fence: u64,
     pub depth: ID3D12Resource,
     pub vectors: ID3D12Resource,
     pub render: [u32; 2],
@@ -2592,21 +2621,38 @@ impl View {
 /// Streamline's frame generation; `None` without one or without a usable
 /// camera.
 pub(crate) fn for_streamline() -> Option<ForStreamline> {
-    let inputs = held(&SUBMITTED).take()?;
+    let inputs = held(&SUBMITTED).take();
+    streamline_inputs(inputs, false)
+}
+
+pub(crate) fn for_parallel_streamline(inputs: Option<Inputs>, enabled: bool) -> Option<ForStreamline> {
+    if !enabled {
+        reset_streamline_history();
+        return None;
+    }
+    streamline_inputs(inputs, true)
+}
+
+fn streamline_inputs(inputs: Option<Inputs>, parallel: bool) -> Option<ForStreamline> {
+    let Some(inputs) = inputs else {
+        if parallel { reset_streamline_history(); }
+        return None;
+    };
     let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
     let camera = recorded.is_some();
-    let Some(view) = recorded.or_else(|| View::projection_only(&inputs)) else {
+    let Some(view) = recorded.or_else(|| if parallel { None } else { View::projection_only(&inputs) }) else {
         NO_CAMERA.fetch_add(1, Relaxed);
         *held(&SL_EARLIER) = None;
         return None;
     };
     let mut earlier_slot = held(&SL_EARLIER);
     // A change between the title's camera and none starts anew.
-    let earlier = earlier_slot.filter(|(_, was)| *was == camera).map(|(v, _)| v);
+    let earlier = earlier_slot.filter(|(_, was)| *was == camera && (!parallel || !inputs.reset)).map(|(v, _)| v);
     *earlier_slot = Some((view, camera));
     drop(earlier_slot);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
+        compute_fence: inputs.compute_fence,
         depth: inputs.copies.depth.clone(),
         vectors: inputs.copies.vectors.clone(),
         render: inputs.render,
