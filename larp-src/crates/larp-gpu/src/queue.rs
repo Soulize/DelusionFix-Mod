@@ -1233,3 +1233,65 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod present_plane_tests {
+    use super::*;
+    const SRGB: u32 = 0;
+    fn plane(colour_space: u32, resource: &This) -> Plane {
+        Plane {
+            token: 0,
+            count: 1,
+            resources: resource,
+            source: std::ptr::null(),
+            placement: std::ptr::null(),
+            colour_space,
+            _rest: [0; 7],
+        }
+    }
+
+    #[test]
+    fn the_first_plane_is_the_base_in_sdr() {
+        // The scene, then the interface: both sRGB.
+        assert_eq!(base_plane([Some(SRGB), Some(SRGB)]), 0);
+        assert_eq!(base_plane([Some(SRGB)]), 0);
+    }
+
+    #[test]
+    fn the_hdr10_scene_is_the_base_when_the_interface_comes_first() {
+        assert_eq!(base_plane([Some(SRGB), Some(HDR10_COLOUR_SPACE)]), 1);
+    }
+
+    #[test]
+    fn an_hdr10_scene_given_first_stays_the_base() {
+        assert_eq!(base_plane([Some(HDR10_COLOUR_SPACE), Some(SRGB)]), 0);
+        assert_eq!(base_plane([Some(HDR10_COLOUR_SPACE)]), 0);
+    }
+
+    #[test]
+    fn an_hdr10_plane_without_a_resource_is_filtered_before_selection() {
+        let resource: This = std::ptr::null();
+        let mut empty = plane(HDR10_COLOUR_SPACE, &resource);
+        empty.count = 0;
+        assert!(present_plane(&empty, 0).is_none());
+        let mut unlisted = plane(HDR10_COLOUR_SPACE, &resource);
+        unlisted.resources = std::ptr::null();
+        assert!(present_plane(&unlisted, 0).is_none());
+        // A readable resource list can also contain no hostable resource.
+        let unhosted = plane(HDR10_COLOUR_SPACE, &resource);
+        assert!(present_plane(&unhosted, 0).is_none());
+    }
+
+    #[test]
+    fn no_plane_gives_the_first() {
+        assert_eq!(base_plane([]), 0);
+    }
+
+    #[test]
+    fn scrgb_scenes_follow_the_same_base_selection() {
+        assert_eq!(base_plane([Some(SRGB), Some(SCRGB_COLOUR_SPACE)]), 1);
+        assert_eq!(base_plane([Some(SCRGB_COLOUR_SPACE), Some(SRGB)]), 0);
+        assert_eq!(base_plane([Some(SCRGB_COLOUR_SPACE), Some(HDR10_COLOUR_SPACE)]), 0);
+    }
+
+}
