@@ -34,6 +34,10 @@ jobs:
       - name: Build portable package
         shell: pwsh
         run: .\build.ps1
+      - name: Benchmark DSP convolution
+        if: github.event_name == 'push' && github.ref_name == 'port/async-audio'
+        working-directory: larp-src
+        run: cargo test --locked --release -p larp-hle bench_convolution_us_per_block -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: DelusionFix-${{ github.sha }}
