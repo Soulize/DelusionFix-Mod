@@ -632,6 +632,14 @@ struct State {
     most: u32,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
+    parallel_pending: Option<Box<dyn std::any::Any + Send>>,
+    parallel_retained: Vec<RetainedInputs>,
+}
+
+struct RetainedInputs {
+    fence: ID3D12Fence,
+    value: u64,
+    _resources: Box<dyn std::any::Any + Send>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -646,7 +654,7 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], parallel_inputs: Option<crate::dlssfg::ForStreamline>) {
     if !live() {
         return;
     }
@@ -655,6 +663,10 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
+    let parallel = crate::dlssfg::parallel_asked();
+    if parallel {
+        state.parallel_retained.retain(|input| unsafe { input.fence.GetCompletedValue() } < input.value);
+    }
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
@@ -668,12 +680,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
+    let inputs = if parallel { parallel_inputs } else if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
     let tagged = match &inputs {
         Some(f) => {
             let constants = f.constants();
             // SAFETY: constants for this frame and viewport.
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+            let constants_ok = code == 0;
             if code != 0 {
                 once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             }
@@ -703,7 +716,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
                 mvec_scale = ?constants.mvec_scale,
                 "Streamline: the first frame with depth and motion vectors tagged"
             );
-            code == 0
+            code == 0 && (!parallel || constants_ok)
         }
         None => {
             if state.on {
@@ -719,11 +732,16 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
+        if parallel {
+            state.parallel_pending = Some(f.keep);
+        } else {
+            state.kept.push(f.keep);
+            if state.kept.len() > 4 {
+                state.kept.remove(0);
+            }
         }
     }
+    if parallel && !tagged { crate::dlssfg::reset_streamline_history(); }
     switch(functions, state, tagged, wanted, size);
 }
 
@@ -772,20 +790,37 @@ unsafe extern "C" fn present_error(error: *const i32) {
 }
 
 /// After the present: what DLSS-G says it showed.
-pub(crate) fn after_present(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) {
+pub(crate) fn after_present(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3, success: bool, completion: Option<(ID3D12Fence, u64)>) {
     if !live() {
         return;
     }
     let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if !on {
-        return;
-    }
+    let (on, pending) = {
+        let mut held = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        held.as_mut().map_or((false, None), |s| (s.on, s.parallel_pending.take()))
+    };
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    // SAFETY: a structure to fill, no options.
-    let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+    // The SDK state and completion token describe this call, even when the
+    // number of displayed frames did not advance.
+    let code = if success && on {
+        unsafe { get_state(&viewport, &mut state, std::ptr::null()) }
+    } else { -1 };
+    if let Some(resources) = pending {
+        let sdk = if code == 0 && state.last_present_inputs_processing_completion_fence_value != 0 {
+            unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) }
+                .map(|f| (f.clone(), state.last_present_inputs_processing_completion_fence_value))
+        } else { None };
+        let (fence, value) = sdk.or(completion)
+            .expect("parallel Streamline presentation has a completion fence");
+        let mut held = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = held.as_mut() {
+            s.parallel_retained.retain(|input| unsafe { input.fence.GetCompletedValue() } < input.value);
+            s.parallel_retained.push(RetainedInputs { fence, value, _resources: resources });
+        }
+    }
     if code != 0 {
+        if crate::dlssfg::parallel_asked() { crate::dlssfg::reset_streamline_history(); }
         return;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
@@ -806,9 +841,28 @@ pub(crate) fn after_present(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISw
     }
 }
 
+/// The host has drained the presenting queue. The SDK's input reader can
+/// own a separate fence; wait for it before discarding retained resources.
+pub(crate) fn drain_parallel_inputs() {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = state.as_mut() {
+        for input in &s.parallel_retained {
+            if unsafe { input.fence.GetCompletedValue() } < input.value {
+                if let Err(error) = unsafe {
+                    input.fence.SetEventOnCompletion(input.value, windows::Win32::Foundation::HANDLE::default())
+                } {
+                    crate::host::fail(format_args!("Streamline input fence could not be drained ({error})"));
+                }
+            }
+        }
+        s.parallel_retained.clear();
+    }
+}
+
 /// Before the swap chain's buffers are made again: frame generation off
 /// (asked on again at the next present).
 pub(crate) fn resizing() {
+    if crate::dlssfg::parallel_asked() { crate::dlssfg::reset_streamline_history(); }
     if !live() {
         return;
     }
