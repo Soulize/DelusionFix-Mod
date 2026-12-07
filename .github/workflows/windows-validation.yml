@@ -1,0 +1,42 @@
+name: Windows validation
+on:
+  push:
+    branches: [main, 'port/**', 'ci/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: validation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install repository toolchain
+        working-directory: larp-src
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: larp-src -> target
+      - name: Test workspace
+        working-directory: larp-src
+        run: cargo test --locked --workspace
+      - name: Check diagnostics build
+        working-directory: larp-src
+        run: cargo check --locked --workspace --features diagnostics
+      - name: Build portable package
+        shell: pwsh
+        run: .\build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DelusionFix-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
