@@ -29,13 +29,13 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_VEHICLE_AUTO_CENTER` | `0`, `1` | `1` | Set `0` to keep the vehicle camera where you left it (no auto-center; build 1.0.2.1). Also `vehicle_auto_center` in `controls.ini`. |
 | `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, right / left mouse buttons are LB / RB (build 1.0.2.1). Also `keyboard_driving` in `controls.ini`. |
 | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
-| `LARP_DS_TRIGGERS` | `0`, `1`, `2`, `3` | on when a PlayStation pad is connected | The title's PS5 effects on a DualSense over USB & Bluetooth: adaptive triggers (L2/R2), light bar colours, the R2 vehicle notch and the PS5 rumble curve. `0` turns them off; `2` = fixed strong resistance on both triggers (a test that the pad takes trigger reports); `3` = the PS5 build's brake / rifle presets. |
-| `LARP_DS_HAPTICS` | `0`, `1` | on when a PlayStation pad is connected | The PS5 build's haptic sounds on the DualSense's actuators. Needs the pad on **USB** (it plays on the pad's 4-channel USB audio device); `0` turns it off. |
+| `LARP_DS_TRIGGERS` | `auto`, `0`/`off`, `1`/`on`, `2`, `3` | `auto` | Native adaptive triggers, dynamic light bar, R2 vehicle notch and PS5 rumble curve; auto activates on PlayStation controller connection, including after launch. `0` disables the hooks, `2` tests strong resistance, `3` runs the PS5 brake/rifle presets. |
+| `LARP_DS_HAPTICS` | `auto`, `0`/`off`, `1`/`on` | `auto` | Sends the game's `PadHaptics` to channels 3–4 of a wired DualSense via WASAPI. Legacy rumble is suppressed during active haptic playback and restored on fallback. |
 | `LARP_HAPTICS_GAIN_DB` | dB (e.g. `8`, `14`) | `8` | Haptics gain. |
 | `LARP_HAPTICS_LOG` / `LARP_PAD_EFFECTS_LOG` | `1` | off | Log the haptics group's levels / the R2 vehicle notch, for bug reports. |
 | `LARP_DS_TRIGGER_RUMBLE` | `wall` | vibration | How Xbox-style trigger rumble levels are played on a DualSense: a rigid wall instead of a trigger vibration. |
-| `LARP_DUALSENSE` | `0`, `1` | auto | `0` reads no PlayStation pad over HID (SDL reads it instead, without the PS5 effects). With a PlayStation pad connected at start, pads otherwise come from XInput and HID rather than SDL. |
-| `LARP_DS_LIGHTBAR` | `RRGGBB` hex or `off` | blue | Custom DualSense LED lightbar color (e.g. `FF0080`) or `off`. |
+| `LARP_DUALSENSE` | `0`, `1`, `auto` | `auto` | Native HID controller routing: `0` disables the HID path, `1` enables native PlayStation pads alongside XInput, `auto` prefers an available XInput/remapped pad and falls back to native HID. |
+| `LARP_DS_LIGHTBAR` | `RRGGBB`, `#RRGGBB`, `off`, `red`, `amber`, `magenta`, `white` | dynamic | Overrides the title's light bar color. Unset follows the game; `off` switches the light bar off. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
