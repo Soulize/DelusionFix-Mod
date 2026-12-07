@@ -75,6 +75,7 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
+    streamline_queue: Option<StreamlineQueue>,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -125,6 +126,12 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     pub(crate) adapter: Option<IDXGIAdapter3>,
+}
+
+struct StreamlineQueue {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    sent: Mutex<u64>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -797,6 +804,8 @@ fn sweep() {
             crate::resource::trim_placed();
         }
     }
+    crate::hudless::sweep_idle(now);
+    crate::slfg::sweep_parallel_targets(now);
     crate::shadow::let_go_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -2044,12 +2053,31 @@ fn create() -> windows::core::Result<Host> {
             .flatten();
         // With Streamline's frame generation the direct queue is made through
         // its device proxy (the native queue behind it is ours to submit on).
+        let direct = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+        let mut streamline_queue = None;
         let queue: ID3D12CommandQueue = match crate::skodar::device_made(&device).or_else(|| crate::slfg::device_made(&device)) {
+            Some(present) if crate::dlssfg::parallel_asked() => {
+                // DLSS-G orders the proxy's queue behind interpolation. Title rendering
+                // continues on an independent normal-priority DIRECT queue.
+                let separate = (|| {
+                    let graphics = device.CreateCommandQueue::<ID3D12CommandQueue>(&direct)?;
+                    let fence = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)?;
+                    Ok::<_, windows::core::Error>((graphics, fence))
+                })();
+                match separate {
+                    Ok((graphics, fence)) => {
+                        streamline_queue = Some(StreamlineQueue { queue: present, fence, sent: Mutex::new(0) });
+                        tracing::info!("Parallel Streamline: dedicated presenting queue");
+                        graphics
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Parallel Streamline: separate graphics queue unavailable; sharing the presenting queue");
+                        present
+                    }
+                }
+            }
             Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?,
+            None => device.CreateCommandQueue(&direct)?,
         };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
@@ -2082,6 +2110,7 @@ fn create() -> windows::core::Result<Host> {
             dynamic_depth_bias,
             device,
             queues: [queue, compute],
+            streamline_queue,
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -2387,7 +2416,8 @@ pub(crate) struct HostList {
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
-    hudless: std::sync::atomic::AtomicU64,
+    hudless: crate::hudless::Recording,
+    parallel_inputs: Mutex<Option<crate::dlssfg::Inputs>>,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -6682,7 +6712,8 @@ impl Host {
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
-                hudless: std::sync::atomic::AtomicU64::new(0),
+                hudless: crate::hudless::Recording::new(),
+                parallel_inputs: Mutex::new(None),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -9046,7 +9077,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], None);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -9417,7 +9448,7 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            self.submit(&runs, true, false, queue, after, None)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -9501,9 +9532,9 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    fn execute_own(&self, list: &HostList, reuse_after: u64, prepare: &mut dyn FnMut([u64; 2])) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2]) else {
+        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], Some((reuse_after, prepare))) else {
             return 0;
         };
         let number = sent.number;
@@ -9554,6 +9585,57 @@ impl Host {
         number
     }
 
+    /// A signal on the actual presenting queue covers the preceding DLSS-G
+    /// call when the SDK does not provide an input-processing fence.
+    pub(crate) fn streamline_completion_fence(&self) -> (ID3D12Fence, u64) {
+        if let Some(present) = self.streamline_queue.as_ref().filter(|_| crate::slfg::live()) {
+            let mut sent = present.sent.lock().unwrap_or_else(|e| e.into_inner());
+            *sent += 1;
+            unsafe { present.queue.Signal(&present.fence, *sent) }
+                .unwrap_or_else(|error| fail(format_args!("Streamline present completion could not be signalled ({error})")));
+            return (present.fence.clone(), *sent);
+        }
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = crate::queues::GRAPHICS;
+        let value = self.signal(&mut submitted, queue)
+            .unwrap_or_else(|error| fail(format_args!("Streamline present completion could not be signalled ({error})")));
+        (self.fences[queue].clone(), value)
+    }
+
+    fn reuse_streamline_buffer(&self, value: u64) {
+        let Some(present) = &self.streamline_queue else { return };
+        if value != 0 && unsafe { present.fence.GetCompletedValue() } < value {
+            unsafe { self.queues[crate::queues::GRAPHICS].Wait(&present.fence, value) }
+                .unwrap_or_else(|error| fail(format_args!("Streamline back-buffer reuse could not be ordered ({error})")));
+        }
+    }
+
+    fn handoff_streamline(&self, produced: [u64; 2]) {
+        if let Some(present) = &self.streamline_queue {
+            for (fence, value) in self.fences.iter().zip(produced) {
+                if value != 0 && unsafe { fence.GetCompletedValue() } < value {
+                    unsafe { present.queue.Wait(fence, value) }
+                        .unwrap_or_else(|error| fail(format_args!("Streamline input producers could not be ordered ({error})")));
+                }
+            }
+        } else {
+            self.order(crate::queues::GRAPHICS, produced[crate::queues::COMPUTE], crate::queues::WHY_SHARED);
+        }
+    }
+
+    fn drain_streamline_present(&self) {
+        if !crate::dlssfg::parallel_asked() || !crate::slfg::live() { return; }
+        let (fence, value) = self.streamline_completion_fence();
+        if let Err(error) = unsafe { fence.SetEventOnCompletion(value, HANDLE::default()) } {
+            fail(format_args!("Streamline presenting queue could not be drained ({error})"));
+        }
+        let completed = unsafe { fence.GetCompletedValue() };
+        if completed == u64::MAX || completed < value {
+            fail(format_args!("Streamline presenting queue did not reach its completion fence"));
+        }
+        crate::slfg::drain_parallel_inputs();
+    }
+
     /// Waits until the thread that lands flights ([`relay_worker`]) has
     /// landed everything in the air ([`late`]) and nothing is being landed.
     /// Every point that settled the flights comes here, so each still sees
@@ -9582,6 +9664,7 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        mut present: Option<(u64, &mut dyn FnMut([u64; 2]))>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         sendprep::begin();
@@ -9980,6 +10063,9 @@ impl Host {
             }
         }
         let staged_directories = self.stage_memory_directories(runs, this_submission);
+        if let Some((reuse, _)) = present.as_ref() {
+            self.reuse_streamline_buffer(*reuse);
+        }
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -10024,6 +10110,9 @@ impl Host {
                 }));
                 // Each write counts from the signal behind its list's group.
                 let mark = marks.get(group).copied().unwrap_or(fence);
+                if crate::dlssfg::parallel_asked() {
+                    list.publish_parallel_inputs(if queue == crate::queues::COMPUTE { mark } else { 0 });
+                }
                 writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
             }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
@@ -10043,6 +10132,7 @@ impl Host {
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
             };
+            if let Some((_, prepare)) = present.as_mut() { prepare(*submitted); }
             working(was_working);
             return Some((submitted, sent));
         }
@@ -10149,6 +10239,10 @@ impl Host {
             }
             let _ = (i, started);
         }
+        if crate::dlssfg::parallel_asked() {
+            for run in runs { run.publish_parallel_inputs(0); }
+        }
+        if let Some((_, prepare)) = present.as_mut() { prepare(*submitted); }
         let _ = &firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
@@ -10698,7 +10792,8 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
+        crate::hudless::discard_recording(self.take_hudless());
+        self.parallel_inputs.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -11131,17 +11226,27 @@ impl HostList {
     /// A hudless copy of the colour without the interface was recorded into the list
     /// (`crate::hudless` `before_target_draw`): its id, taken at the submission.
     pub(crate) fn mark_hudless(&self, id: u64) {
-        self.hudless.store(id, Ordering::Relaxed);
+        self.hudless.set(id);
     }
 
     /// The hudless copy the list recorded, if any.
     pub(crate) fn hudless(&self) -> u64 {
-        self.hudless.load(Ordering::Relaxed)
+        self.hudless.get()
     }
 
     /// As [`HostList::hudless`], taken.
+    pub(crate) fn set_parallel_inputs(&self, inputs: crate::dlssfg::Inputs) {
+        *self.parallel_inputs.lock().unwrap_or_else(|e| e.into_inner()) = Some(inputs);
+    }
+
+    fn publish_parallel_inputs(&self, compute_fence: u64) {
+        if let Some(inputs) = self.parallel_inputs.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            crate::dlssfg::publish_parallel_inputs(inputs, compute_fence);
+        }
+    }
+
     pub(crate) fn take_hudless(&self) -> u64 {
-        self.hudless.swap(0, Ordering::Relaxed)
+        self.hudless.take()
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -13018,6 +13123,7 @@ struct Presenter {
     height: u32,
     format: DXGI_FORMAT,
     color_space: crate::hdr::ColorSpaceState,
+    consumed: Vec<u64>,
     copy: HostList,
     composer: Option<crate::planes::Composer>,
     /// With presents sent ahead ([`late`]): a list for each
@@ -13489,6 +13595,7 @@ impl Meter {
             crate::copyslab::report();
             crate::heaps::ahead_report();
             crate::drivercache::second();
+            if crate::dlssfg::parallel_asked() { crate::slfg::line(frames as f64); }
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -13561,6 +13668,20 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        let parallel = crate::dlssfg::parallel_asked();
+        // Take the actual submitted recording once per presentation attempt,
+        // even when a later format or swap-chain operation fails.
+        let (mut parallel_inputs, mut parallel_capture) = if parallel {
+            let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            (crate::dlssfg::take_parallel_inputs(), crate::hudless::presented(&scene.texture.texture))
+        } else { (None, None) };
+        struct Attempt(bool);
+        impl Drop for Attempt {
+            fn drop(&mut self) {
+                if self.0 { crate::dlssfg::reset_streamline_history(); }
+            }
+        }
+        let mut attempt = Attempt(parallel);
         let shown = &*scene.texture;
         let texture = &shown.texture;
         // SAFETY: a live resource.
@@ -13616,6 +13737,7 @@ impl Host {
             tracing::warn!("swap chain: target window destroyed, recreating presenter");
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            self.drain_streamline_present();
             crate::slfg::resizing();
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
@@ -13634,6 +13756,7 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            self.drain_streamline_present();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -13643,6 +13766,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    p.consumed = vec![0; buffers() as usize];
                     crate::hdr::reset(&mut p.color_space);
                     tracing::info!(
                         width,
@@ -13666,7 +13790,8 @@ impl Host {
                 // encoding. Drain them only when a color-space attempt is due.
                 settle_now(WHY_SYNC);
                 crate::dlssfg::before_resize();
-                crate::slfg::resizing();
+                self.drain_streamline_present();
+            crate::slfg::resizing();
             }
             crate::hdr::show_color_space(&p.swap_chain, &mut p.color_space, format, scene.color_space, frame);
         }
@@ -13701,7 +13826,7 @@ impl Host {
             .collect();
         // The frame's colour without the interface (`crate::hudless`), consumed
         // once per present and shared with the active frame generation path.
-        let hudless = crate::hudless::presented(&shown.texture);
+        let hudless = if parallel { parallel_capture.take() } else { crate::hudless::presented(&shown.texture) };
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
@@ -13727,6 +13852,7 @@ impl Host {
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
+            let reuse_after = if parallel && streamline { p.consumed.get(index as usize).copied().unwrap_or(0) } else { 0 };
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
@@ -13783,6 +13909,9 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
+            let mut targets = None;
+            let mut targets_have_alpha = false;
+            let mut direct_capture = None;
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 let base = crate::planes::Plane {
@@ -13797,10 +13926,59 @@ impl Host {
                     placement: plane.4.placement,
                     color_space: plane.4.color_space,
                 }).collect();
-                let composed = composer.as_mut()?.record(self, list, &back, [width, height], format, color_space, base, &overlays);
+                if parallel && streamline && crate::dlssfg::asked_count() != 0 && overlays.len() == 1 {
+                    targets = crate::slfg::parallel_targets([width, height], format);
+                }
+                let composer = composer.as_mut()?;
+                let mut composed = targets.as_ref().is_some_and(|t| composer.record_mrt(self, list, &back, [width, height], format, color_space, base, &overlays, Some(t)));
+                if !composed {
+                    targets = None;
+                    composed = composer.record(self, list, &back, [width, height], format, color_space, base, &overlays);
+                }
+                targets_have_alpha = targets.is_some();
+                if let Some(t) = &targets { copy.hold(Box::new(t.clone())); }
                 if !composed {
                     copy.close();
                     return None;
+                }
+            }
+            // A single-plane title can embed UI directly in the presented
+            // texture. Lease its pre-UI capture through the SDK's read fence.
+            // Where color conversion or scaling is needed, use the same
+            // composition parameters as the final picture.
+            if parallel && streamline && crate::dlssfg::asked_count() != 0
+                && targets.is_none()
+            {
+                if let Some(bare) = hudless.as_ref().filter(|_| over.is_empty()) {
+                    let bare_desc = bare.texture.GetDesc();
+                    if whole && bare_desc.Format == format
+                        && (bare_desc.Width, bare_desc.Height) == (u64::from(width), height)
+                    {
+                        direct_capture = Some(bare.clone());
+                    } else if let (Some(view), Some(target)) = (crate::planes::view(&bare_desc),
+                        crate::slfg::parallel_targets([width, height], format))
+                    {
+                        list.ResourceBarrier(&[transition(&bare.texture, crate::hudless::REST,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                        let recorded = target.record_scene(self, list, color_space, crate::planes::Plane {
+                            texture: &bare.texture, format: view, placement: scene.placement, color_space: scene_color_space,
+                        });
+                        list.ResourceBarrier(&[transition(&bare.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            crate::hudless::REST)]);
+                        copy.hold(Box::new(bare.clone()));
+                        copy.hold(Box::new(target.clone()));
+                        if recorded { targets = Some(target); }
+                    }
+                } else if !over.is_empty() {
+                    // MRT can be unavailable on a format or with multiple
+                    // overlays. Keep the scene-only output with a null UI tag.
+                    if let (Some(view), Some(target)) = (viewed, crate::slfg::parallel_targets([width, height], format)) {
+                        let recorded = target.record_scene(self, list, color_space, crate::planes::Plane {
+                            texture, format: view, placement: scene.placement, color_space: scene_color_space,
+                        });
+                        copy.hold(Box::new(target.clone()));
+                        if recorded { targets = Some(target); }
+                    }
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -13828,17 +14006,33 @@ impl Host {
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
             copy.close();
+            let reflex_frame = crate::reflex::presenting();
+            let mut inputs = None;
+            let mut produced = [0; 2];
+            let mut prepare = |fences: [u64; 2]| {
+                if parallel && streamline {
+                    inputs = crate::dlssfg::for_parallel_streamline(
+                        parallel_inputs.take(), reflex_frame, crate::dlssfg::asked_count() != 0 && reflex_frame != 0,
+                    );
+                    produced = fences;
+                    produced[crate::queues::COMPUTE] = inputs.as_ref().map_or(0, |i| i.compute_fence);
+                }
+            };
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let flown = self.execute_own(copy, reuse_after, &mut prepare);
                     p.ahead[i].1 = flown;
                     flown
                 }
                 None => {
-                    self.execute(&[copy]);
+                    let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2],
+                        Some((reuse_after, &mut prepare)));
                     0
                 }
             };
+            if parallel && streamline {
+                self.handoff_streamline(produced);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -13850,19 +14044,32 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
-                let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(reflex_frame, [width, height], inputs.take(), targets.take(),
+                        targets_have_alpha, direct_capture.take());
                 }
+                if parallel { crate::reflex::parallel_present_begin(reflex_frame); }
+                let called = std::time::Instant::now();
                 let result = p.swap_chain.Present(0, present_flags());
+                let elapsed = called.elapsed();
+                if parallel { crate::reflex::parallel_present_end(reflex_frame); }
                 presented(result);
-                if streamline && result.is_ok() {
-                    crate::slfg::after_present(&p.swap_chain);
+                if streamline && (result.is_ok() || parallel) {
+                    let completion = parallel.then(|| self.streamline_completion_fence());
+                    if let Some((_, value)) = completion.as_ref() {
+                        if self.streamline_queue.is_some() {
+                            if let Some(consumed) = p.consumed.get_mut(index as usize) {
+                                *consumed = *value;
+                            }
+                        }
+                    }
+                    crate::slfg::after_present(&p.swap_chain, result.is_ok(), completion, elapsed);
                 }
+                if result.is_ok() && streamline { attempt.0 = false; }
                 // Skodar: what Streamline's swap chain made of the present.
                 crate::dlssfg::skodar_presented(&p.swap_chain, result.is_ok());
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, elapsed);
                 }
             }
             p.meter.frame(p.hwnd);
@@ -13995,6 +14202,7 @@ impl Host {
                 height,
                 format,
                 color_space: crate::hdr::new_swap_chain(),
+                consumed: vec![0; buffers() as usize],
                 copy,
                 composer: None,
                 ahead: Vec::new(),

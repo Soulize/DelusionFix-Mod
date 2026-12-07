@@ -106,23 +106,39 @@ float3 encode_color(float3 value) {
     if (output_space == 1u) return finite_color(value);
     return pow(saturate(value * (80.0 / paper_white_nits)), 1.0 / 2.2);
 }
-float4 texel(Corner c) : SV_Target {
+float4 shade(Corner c, out float4 bare, out float alpha) {
     float4 s = sample_plane(scene, scene_source, scene_place, c.uv);
     float4 o = has_overlay != 0u
         ? sample_plane(overlay, overlay_source, overlay_place, c.uv) : 0;
-    float alpha = clean1(o.a);
+    alpha = clean1(o.a);
     if (output_space == 0u && scene_space == 0u && overlay_space == 0u) {
         // Preserve SDR's premultiplied display-space blend and exposure.
         if (exposure_mul != 1.0) {
             float3 scene_linear = pow(max(s.rgb, 0.0), 2.2) * exposure_mul;
             s.rgb = pow(clean(scene_linear), 1.0 / 2.2);
         }
+        bare = float4(clean(s.rgb), 1);
         return float4(clean(o.rgb + s.rgb * (1.0 - alpha)), 1);
     }
     float3 background = decode_color(s.rgb, scene_space) * exposure_mul;
+    bare = float4(encode_color(background), 1);
     // Decode straight colour, then apply coverage in linear light.
     float3 foreground = alpha > 0.0 ? decode_color(o.rgb / alpha, overlay_space) : 0;
     return float4(encode_color(foreground * alpha + background * (1.0 - alpha)), 1);
+}
+float4 texel(Corner c) : SV_Target {
+    float4 bare; float alpha;
+    return shade(c, bare, alpha);
+}
+struct GeneratedInputs {
+    float4 color : SV_Target0;
+    float4 hudless : SV_Target1;
+    float alpha : SV_Target2;
+};
+GeneratedInputs texel_fg(Corner c) {
+    GeneratedInputs result;
+    result.color = shade(c, result.hudless, result.alpha);
+    return result;
 }
 "#;
 
@@ -237,7 +253,7 @@ pub fn exposure_status() -> String {
 /// Device-wide pipelines contain no per-frame descriptors or resources.
 struct Pass {
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<((i32, bool), Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -316,31 +332,39 @@ impl Pass {
         }
     }
 
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, mrt: bool) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some((_, pipeline)) = made.iter().find(|entry| entry.0 == format.0) {
+        if let Some((_, pipeline)) = made.iter().find(|entry| entry.0 == (format.0, mrt)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format) {
+        let pipeline = match self.make(device, format, mrt) {
             Ok(pipeline) => Some(pipeline),
             Err(error) => {
                 tracing::warn!(%error, format = format.0, "present planes: could not create the composite pipeline");
                 None
             }
         };
-        made.push((format.0, pipeline.clone()));
+        made.push(((format.0, mrt), pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, mrt: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let ps = crate::host::compile(SOURCE, if mrt { s!("texel_fg") } else { s!("texel") }, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
         targets[0] = format;
+        if mrt {
+            targets[1] = format;
+            targets[2] = DXGI_FORMAT_R8_UNORM;
+            blending.IndependentBlendEnable = true.into();
+            for target in &mut blending.RenderTarget[..3] {
+                target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            }
+        }
         // SAFETY: the description points at live shaders and root signature.
         unsafe {
             device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -356,7 +380,7 @@ impl Pass {
                     ..Default::default()
                 },
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                NumRenderTargets: 1,
+                NumRenderTargets: if mrt { 3 } else { 1 },
                 RTVFormats: targets,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
@@ -459,13 +483,24 @@ impl Composer {
         base: Plane<'_>,
         overlays: &[Plane<'_>],
     ) -> bool {
+        self.record_mrt(host, list, back, size, format, output_color_space, base, overlays, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_mrt(
+        &mut self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource, size: [u32; 2], format: DXGI_FORMAT,
+        output_color_space: DXGI_COLOR_SPACE_TYPE, base: Plane<'_>, overlays: &[Plane<'_>],
+        mrt: Option<&crate::slfg::ParallelTargets>,
+    ) -> bool {
+        if mrt.is_some() && overlays.len() > 1 { return false; }
         if size.contains(&0) || !matches!(output_color_space.0, 0 | 1 | 12) {
             return false;
         }
         let Some(pass) = pass(&host.device) else { return false };
-        let Some(pipeline) = pass.pipeline(&host.device, format) else { return false };
+        let Some(pipeline) = pass.pipeline(&host.device, format, mrt.is_some()) else { return false };
         let intermediate_pipeline = if overlays.len() > 1 {
-            let Some(pipeline) = pass.pipeline(&host.device, DXGI_FORMAT_R16G16B16A16_FLOAT) else { return false };
+            let Some(pipeline) = pass.pipeline(&host.device, DXGI_FORMAT_R16G16B16A16_FLOAT, false) else { return false };
             Some(pipeline)
         } else {
             None
@@ -507,7 +542,7 @@ impl Composer {
                 host, list, pass, target_pipeline, draw, target, size,
                 if final_draw { output_space } else { intermediate_space },
                 source, overlays.get(draw).copied(),
-                if draw == 0 { exposure_ev().exp2() } else { 1.0 }, final_draw,
+                if draw == 0 { exposure_ev().exp2() } else { 1.0 }, final_draw, mrt,
             );
             // SAFETY: this draw has finished writing the intermediate target;
             // the next draw samples it, or it remains ready for the next frame.
@@ -537,6 +572,7 @@ impl Composer {
         overlay: Option<Plane<'_>>,
         exposure: f32,
         final_draw: bool,
+        mrt: Option<&crate::slfg::ParallelTargets>,
     ) {
         let mut constants = [0u32; CONSTANTS as usize];
         // SAFETY: this slot owns its heap and these sources remain live until
@@ -588,7 +624,20 @@ impl Composer {
             list.SetPipelineState(pipeline);
             list.SetGraphicsRootDescriptorTable(0, gpu);
             list.SetGraphicsRoot32BitConstants(1, CONSTANTS, constants.as_ptr().cast(), 0);
-            list.OMSetRenderTargets(1, Some(&target), false, None);
+            if let Some(mrt) = mrt {
+                let targets = [target, host.rtv(1, Some(&mrt.hudless), None), host.rtv(2, Some(&mrt.alpha), None)];
+                list.ResourceBarrier(&[
+                    crate::host::transition(&mrt.hudless, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    crate::host::transition(&mrt.alpha, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                ]);
+                if window_viewport.is_some() {
+                    list.ClearRenderTargetView(targets[1], &[0.0, 0.0, 0.0, 1.0], None);
+                    list.ClearRenderTargetView(targets[2], &[0.0; 4], None);
+                }
+                list.OMSetRenderTargets(3, Some(targets.as_ptr()), false, None);
+            } else {
+                list.OMSetRenderTargets(1, Some(&target), false, None);
+            }
             list.RSSetViewports(&[window_viewport.unwrap_or(D3D12_VIEWPORT {
                 Width: size[0] as f32,
                 Height: size[1] as f32,
@@ -598,6 +647,12 @@ impl Composer {
             list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.DrawInstanced(3, 1, 0, 0);
+            if let Some(mrt) = mrt {
+                list.ResourceBarrier(&[
+                    crate::host::transition(&mrt.hudless, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    crate::host::transition(&mrt.alpha, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                ]);
+            }
         }
     }
 }
@@ -672,6 +727,8 @@ mod tests {
             .expect("present compositor vertex shader");
         crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))
             .expect("present compositor pixel shader");
+        crate::host::compile(SOURCE, s!("texel_fg"), s!("ps_5_1"))
+            .expect("present compositor HUDless and UI alpha outputs");
     }
 
     #[test]

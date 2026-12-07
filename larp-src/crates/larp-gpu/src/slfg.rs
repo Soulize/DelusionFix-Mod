@@ -44,6 +44,7 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
 const INTERPOSER: &str = "sl.interposer.dll";
@@ -69,6 +70,9 @@ macro_rules! once {
 /// frame generator ([`crate::skodar`] loads Streamline itself, and only one
 /// of them may).
 pub fn backend_streamline() -> bool {
+    if crate::dlssfg::parallel_asked() {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         if crate::dlssfg::skodar_asked() {
@@ -122,6 +126,7 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_get_state: Option<abi::SlReflexGetState>,
     reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
@@ -488,6 +493,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         dlssg_set_options: f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions),
         dlssg_get_state: f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState),
         reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
+        reflex_get_state: f!(abi::FEATURE_REFLEX, c"slReflexGetState", abi::SlReflexGetState),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
     };
@@ -629,6 +635,80 @@ struct State {
     most: u32,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
+    parallel_pending: Option<Box<dyn std::any::Any + Send>>,
+    parallel_retained: Vec<RetainedInputs>,
+}
+
+/// Bounded pool for the separate scene and UI coverage outputs. A lease is
+/// held by the command list and by the SDK's input-completion fence.
+pub(crate) struct ParallelTargets {
+    pub(crate) hudless: ID3D12Resource,
+    pub(crate) alpha: ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    last_used_ms: AtomicU64,
+    composer: Mutex<Option<crate::planes::Composer>>,
+}
+
+static PARALLEL_TARGETS: Mutex<Vec<std::sync::Arc<ParallelTargets>>> = Mutex::new(Vec::new());
+
+pub(crate) fn sweep_parallel_targets(now: u64) {
+    let Ok(mut pool) = PARALLEL_TARGETS.try_lock() else { return };
+    pool.retain(|t| std::sync::Arc::strong_count(t) > 1
+        || now.saturating_sub(t.last_used_ms.load(Relaxed)) < 30_000);
+}
+
+impl ParallelTargets {
+    /// A separately captured scene may need the same crop and color conversion
+    /// as the final picture. Its composer belongs to this exclusive lease.
+    pub(crate) fn record_scene(
+        &self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList,
+        output_space: DXGI_COLOR_SPACE_TYPE, scene: crate::planes::Plane<'_>,
+    ) -> bool {
+        let mut composer = self.composer.lock().unwrap_or_else(|e| e.into_inner());
+        if composer.is_none() {
+            *composer = crate::planes::Composer::new(&host.device).ok();
+        }
+        let Some(composer) = composer.as_mut() else { return false };
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(&self.hudless,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        }
+        let recorded = composer.record(host, list, &self.hudless, self.size, self.format, output_space, scene, &[]);
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(&self.hudless,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+        }
+        recorded
+    }
+}
+
+pub(crate) fn parallel_targets(size: [u32; 2], format: DXGI_FORMAT) -> Option<std::sync::Arc<ParallelTargets>> {
+    use std::sync::Arc;
+    let mut pool = PARALLEL_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crate::host::now_ms();
+    pool.retain(|t| Arc::strong_count(t) > 1 || (t.size == size && t.format == format));
+    if let Some(t) = pool.iter().find(|t| Arc::strong_count(t) == 1 && t.size == size && t.format == format) {
+        t.last_used_ms.store(now, Relaxed);
+        return Some(t.clone());
+    }
+    if pool.len() >= 4 { return None; }
+    let make = |format| crate::dlssfg::texture(&D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]), Height: size[1], DepthOrArraySize: 1, MipLevels: 1,
+        Format: format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+    }, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    let t = Arc::new(ParallelTargets { hudless: make(format)?, alpha: make(DXGI_FORMAT_R8_UNORM)?, size, format,
+        last_used_ms: AtomicU64::new(now), composer: Mutex::new(None) });
+    pool.push(t.clone());
+    Some(t)
+}
+
+struct RetainedInputs {
+    fence: ID3D12Fence,
+    value: u64,
+    _resources: Box<dyn std::any::Any + Send>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -638,12 +718,17 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static PRESENT_MAX_US: AtomicU64 = AtomicU64::new(0);
+static SDK_INPUT_FENCES: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_INPUT_FENCES: AtomicU64 = AtomicU64::new(0);
+static LAST_REFLEX_REPORT: AtomicU64 = AtomicU64::new(0);
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], parallel_inputs: Option<crate::dlssfg::ForStreamline>, targets: Option<std::sync::Arc<ParallelTargets>>, targets_have_alpha: bool, capture: Option<crate::hudless::Capture>) {
     if !live() {
         return;
     }
@@ -652,34 +737,53 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
+    let parallel = crate::dlssfg::parallel_asked();
+    if parallel {
+        state.parallel_retained.retain(|input| unsafe { input.fence.GetCompletedValue() } < input.value);
+    }
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
+        if parallel { crate::dlssfg::reset_streamline_history(); }
         switch(functions, state, false, wanted, size);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
+        if parallel {
+            crate::dlssfg::reset_streamline_history();
+            switch(functions, state, false, wanted, size);
+        }
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
+    let inputs = if parallel { parallel_inputs } else if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
     let tagged = match &inputs {
         Some(f) => {
             let constants = f.constants();
             // SAFETY: constants for this frame and viewport.
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+            let constants_ok = code == 0;
             if code != 0 {
                 once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             }
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-            let tags = [
+            let mut tags = vec![
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             ];
+            let mut hudless = targets.as_ref().map(|t| &t.hudless)
+                .or_else(|| capture.as_ref().map(|c| &c.texture))
+                .map(|t| abi::Resource::texture(t.as_raw(), INPUT_STATE));
+            let mut alpha = targets.as_ref().filter(|_| targets_have_alpha)
+                .map(|t| abi::Resource::texture(t.alpha.as_raw(), INPUT_STATE));
+            if parallel {
+                tags.push(abi::ResourceTag::new(hudless.as_mut().map_or(std::ptr::null_mut(), |r| r), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+                tags.push(abi::ResourceTag::new(alpha.as_mut().map_or(std::ptr::null_mut(), |r| r), abi::BUFFER_UI_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+            }
             // SAFETY: tags of live textures of ours in their state of rest;
             // the lists that wrote them were submitted before this present.
             let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -700,14 +804,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
                 mvec_scale = ?constants.mvec_scale,
                 "Streamline: the first frame with depth and motion vectors tagged"
             );
-            code == 0
+            code == 0 && (!parallel || constants_ok)
         }
         None => {
             if state.on {
                 // No upscaling this frame (a menu, a load): what was tagged
                 // may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+                let kinds = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_ALPHA];
+                let tags: Vec<_> = kinds[..if parallel { 4 } else { 2 }].iter().map(|&kind|
+                    abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))).collect();
                 // SAFETY: null tags.
                 unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
             }
@@ -716,11 +821,16 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
+        if parallel {
+            state.parallel_pending = Some(Box::new((f.keep, targets, capture)));
+        } else {
+            state.kept.push(f.keep);
+            if state.kept.len() > 4 {
+                state.kept.remove(0);
+            }
         }
     }
+    if parallel && !tagged { crate::dlssfg::reset_streamline_history(); }
     switch(functions, state, tagged, wanted, size);
 }
 
@@ -769,20 +879,45 @@ unsafe extern "C" fn present_error(error: *const i32) {
 }
 
 /// After the present: what DLSS-G says it showed.
-pub(crate) fn after_present(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) {
+pub(crate) fn after_present(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3, success: bool, completion: Option<(ID3D12Fence, u64)>, elapsed: std::time::Duration) {
     if !live() {
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if !on {
-        return;
-    }
+    let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+    PRESENT_US.fetch_add(us, Relaxed);
+    PRESENT_MAX_US.fetch_max(us, Relaxed);
+    let get_state = FUNCTIONS.get().and_then(|f| f.dlssg_get_state);
+    let (on, pending) = {
+        let mut held = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        held.as_mut().map_or((false, None), |s| (s.on, s.parallel_pending.take()))
+    };
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    // SAFETY: a structure to fill, no options.
-    let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+    // The SDK state and completion token describe this call, even when the
+    // number of displayed frames did not advance.
+    let code = if success && on {
+        get_state.map_or(-1, |get| unsafe { get(&viewport, &mut state, std::ptr::null()) })
+    } else { -1 };
+    if let Some(resources) = pending {
+        let sdk = if code == 0 && state.last_present_inputs_processing_completion_fence_value != 0 {
+            unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) }
+                .map(|f| (f.clone(), state.last_present_inputs_processing_completion_fence_value))
+        } else { None };
+        if sdk.is_some() {
+            SDK_INPUT_FENCES.fetch_add(1, Relaxed);
+        } else {
+            FALLBACK_INPUT_FENCES.fetch_add(1, Relaxed);
+        }
+        let (fence, value) = sdk.or(completion)
+            .expect("parallel Streamline presentation has a completion fence");
+        let mut held = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = held.as_mut() {
+            s.parallel_retained.retain(|input| unsafe { input.fence.GetCompletedValue() } < input.value);
+            s.parallel_retained.push(RetainedInputs { fence, value, _resources: resources });
+        }
+    }
     if code != 0 {
+        if crate::dlssfg::parallel_asked() { crate::dlssfg::reset_streamline_history(); }
         return;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
@@ -803,9 +938,28 @@ pub(crate) fn after_present(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISw
     }
 }
 
+/// The host has drained the presenting queue. The SDK's input reader can
+/// own a separate fence; wait for it before discarding retained resources.
+pub(crate) fn drain_parallel_inputs() {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = state.as_mut() {
+        for input in &s.parallel_retained {
+            if unsafe { input.fence.GetCompletedValue() } < input.value {
+                if let Err(error) = unsafe {
+                    input.fence.SetEventOnCompletion(input.value, windows::Win32::Foundation::HANDLE::default())
+                } {
+                    crate::host::fail(format_args!("Streamline input fence could not be drained ({error})"));
+                }
+            }
+        }
+        s.parallel_retained.clear();
+    }
+}
+
 /// Before the swap chain's buffers are made again: frame generation off
 /// (asked on again at the next present).
 pub(crate) fn resizing() {
+    if crate::dlssfg::parallel_asked() { crate::dlssfg::reset_streamline_history(); }
     if !live() {
         return;
     }
@@ -836,6 +990,10 @@ pub(crate) fn generating() -> u32 {
 }
 
 /// For the layer's menu: what Streamline does, or why it does not.
+pub(crate) fn most() -> u32 {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(3, |s| if s.most == 0 { 3 } else { s.most })
+}
+
 pub(crate) fn status() -> Option<String> {
     if !backend_streamline() {
         return None;
@@ -847,28 +1005,105 @@ pub(crate) fn status() -> Option<String> {
         return Some("Streamline: not in (see the log).".to_owned());
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let name = if crate::dlssfg::parallel_asked() { "Parallel Streamline" } else { "DLSS-G through Streamline" };
     Some(match state.as_ref() {
-        Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
-        _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
+        Some(s) if s.on => format!("{name}: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
+        _ => format!("{name}: off (on at the next frame with the upscaler's inputs)."),
     })
 }
 
-/// A line for the frame-rate report.
-#[allow(dead_code)]
+fn reflex_gpu_times(reports: &[abi::ReflexReport], after: u64) -> Option<(u64, usize, f64, f64)> {
+    let mut completed: Vec<_> = reports.iter().filter(|report| {
+        report.frame_id > after
+            && report.gpu_render_start_time != 0
+            && report.gpu_render_end_time > report.gpu_render_start_time
+            && report.gpu_active_render_time_us != 0
+            && report.gpu_frame_time_us != 0
+    }).collect();
+    completed.sort_unstable_by_key(|report| report.frame_id);
+    completed.dedup_by_key(|report| report.frame_id);
+    let latest = completed.last()?.frame_id;
+    let samples = completed.len();
+    let active_us: u64 = completed.iter().map(|report| u64::from(report.gpu_active_render_time_us)).sum();
+    let frame_us: u64 = completed.iter().map(|report| u64::from(report.gpu_frame_time_us)).sum();
+    Some((latest, samples, active_us as f64 / samples as f64 / 1e3, frame_us as f64 / samples as f64 / 1e3))
+}
+
+/// Called once by the ordinary five-second frame-rate report, including
+/// release builds. Reflex's latest completed samples have their own count;
+/// they need not cover every frame since the previous report.
 pub(crate) fn line(frames: f64) {
-    if !live() {
-        return;
-    }
     let presents = PRESENTS.swap(0, Relaxed);
     if presents == 0 {
         return;
     }
-    tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+    let tagged = TAGGED.swap(0, Relaxed);
+    let untagged = UNTAGGED.swap(0, Relaxed);
+    let shown = SHOWN.swap(0, Relaxed);
+    let present_us = PRESENT_US.swap(0, Relaxed);
+    let present_max_us = PRESENT_MAX_US.swap(0, Relaxed);
+    let sdk_fences = SDK_INPUT_FENCES.swap(0, Relaxed);
+    let fallback_fences = FALLBACK_INPUT_FENCES.swap(0, Relaxed);
+    let retained = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.parallel_retained.len());
+    tracing::info!(
+        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {tagged} tagged, {untagged} without inputs, {shown} frames shown by DLSS-G, status {:#x}; \
+         Present CPU {:.2} ms on average, {:.2} ms the longest; input fences {sdk_fences} SDK, {fallback_fences} presenting-queue fallback, {retained} retained input sets",
         presents as f64 / frames.max(1.0),
-        TAGGED.swap(0, Relaxed),
-        UNTAGGED.swap(0, Relaxed),
-        SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
+        present_us as f64 / presents as f64 / 1e3,
+        present_max_us as f64 / 1e3,
     );
+    let Some(get) = FUNCTIONS.get().and_then(|functions| functions.reflex_get_state) else {
+        tracing::info!("  Streamline Reflex GPU timings unavailable: slReflexGetState is unavailable");
+        return;
+    };
+    let mut state = abi::ReflexState::default();
+    // SAFETY: the SDK fills the initialized state and its report arrays.
+    let code = unsafe { get(&mut state) };
+    if code != 0 || !state.latency_report_available {
+        tracing::info!("  Streamline Reflex GPU timings unavailable: result {code}, latency reports available {}", state.latency_report_available);
+        return;
+    }
+    let Some((latest, samples, active_ms, frame_ms)) = reflex_gpu_times(&state.frame_report, LAST_REFLEX_REPORT.load(Relaxed)) else {
+        tracing::info!("  Streamline Reflex GPU timings unavailable: no new completed reports with GPU timing data");
+        return;
+    };
+    LAST_REFLEX_REPORT.store(latest, Relaxed);
+    tracing::info!(
+        "  Streamline Reflex GPU timings over {samples} new completed frame reports: GPU active render {active_ms:.2} ms/frame, GPU frame {frame_ms:.2} ms/frame (averages)"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflex_gpu_times_use_only_new_complete_nonzero_reports() {
+        let report = |frame_id, active_us, frame_us| abi::ReflexReport {
+            frame_id,
+            gpu_render_start_time: 1_000,
+            gpu_render_end_time: 20_000,
+            gpu_active_render_time_us: active_us,
+            gpu_frame_time_us: frame_us,
+            ..Default::default()
+        };
+        let completed = report(4, 6_000, 10_000);
+        let reports = [
+            completed,
+            report(3, 4_000, 8_000),
+            completed,
+            report(2, 1_000, 2_000),
+            report(5, 0, 10_000),
+            report(6, 6_000, 0),
+            abi::ReflexReport { gpu_render_end_time: 0, ..report(7, 6_000, 10_000) },
+            abi::ReflexReport { gpu_render_start_time: 0, ..report(8, 6_000, 10_000) },
+            abi::ReflexReport { gpu_render_end_time: 999, ..report(9, 6_000, 10_000) },
+            report(0, 6_000, 10_000),
+        ];
+        assert_eq!(reflex_gpu_times(&reports, 2), Some((4, 2, 5.0, 9.0)));
+        assert_eq!(reflex_gpu_times(&reports, 4), None, "old samples and unavailable fields must not look like zero GPU time");
+        assert_eq!(reflex_gpu_times(&[report(5, 6_000, 10_000)], 4), Some((5, 1, 6.0, 10.0)));
+        assert_eq!(reflex_gpu_times(&[], 0), None);
+    }
 }
