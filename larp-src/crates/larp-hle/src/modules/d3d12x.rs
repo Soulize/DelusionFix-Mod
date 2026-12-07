@@ -45,6 +45,7 @@ pub use larp_gpu::pipeline::{enable_late_drawn, precompile, save_pipeline_cache,
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;
+pub use larp_gpu::set_default_present_cap;
 
 /// The title's watchdog heartbeat is at `at`: it is fed while the title's
 /// threads wait for pipelines.

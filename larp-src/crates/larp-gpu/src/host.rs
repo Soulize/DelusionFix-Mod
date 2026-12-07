@@ -124,7 +124,7 @@ pub(crate) struct Host {
     presenter: Mutex<Option<Presenter>>,
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
-    adapter: Option<IDXGIAdapter3>,
+    pub(crate) adapter: Option<IDXGIAdapter3>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -13005,16 +13005,25 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+/// A title display plane, with the PresentX metadata that belongs to it.
+pub(crate) struct PresentPlane {
+    pub(crate) texture: std::sync::Arc<crate::resource::HostTexture>,
+    pub(crate) placement: crate::planes::Placement,
+    pub(crate) color_space: Option<u32>,
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    color_space: crate::hdr::ColorSpaceState,
     copy: HostList,
+    composer: Option<crate::planes::Composer>,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
-    ahead: Vec<(HostList, u64)>,
+    ahead: Vec<(HostList, u64, Option<crate::planes::Composer>)>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -13547,46 +13556,47 @@ impl Host {
     /// diagnostics builds, whether the frame was black.
     pub(crate) fn present(
         &self,
-        shown: &crate::resource::HostTexture,
-        over: &[std::sync::Arc<crate::resource::HostTexture>],
+        scene: &PresentPlane,
+        over: &[PresentPlane],
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        let shown = &*scene.texture;
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let Some(format) = swap_format(desc.Format) else {
+        let viewed = crate::planes::view(&desc);
+        let Some(format) = swap_format(desc.Format)
+            .or_else(|| viewed.map(|_| DXGI_FORMAT_R16G16B16A16_FLOAT))
+        else {
             tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
             return None;
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32, &PresentPlane)> = over
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
-                let of = unsafe { plane.texture.GetDesc() };
-                let Some(viewed) = swap_format(of.Format) else {
+                let of = unsafe { plane.texture.texture.GetDesc() };
+                let Some(viewed) = crate::planes::view(&of) else {
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
                         tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
                     }
                     return None;
                 };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
+                Some((&*plane.texture, viewed, of.Width as u32, of.Height, plane))
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        let desired_color_space = crate::hdr::target_color_space(format, scene.color_space);
+        let copy_compatible = viewed.is_none_or(|viewed| viewed == format);
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
-        // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height)
-            && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -13607,6 +13617,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
         }
         if presenter.is_none() {
@@ -13632,7 +13643,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    crate::hdr::reset(&mut p.color_space);
                     tracing::info!(
                         width,
                         height,
@@ -13648,15 +13659,67 @@ impl Host {
                 }
             }
         }
+        let needs_drain = p.color_space.needs_drain();
+        if p.color_space.should_attempt(desired_color_space, std::time::Instant::now()) {
+            if needs_drain {
+                // Generated pictures still waiting belong to the previous
+                // encoding. Drain them only when a color-space attempt is due.
+                settle_now(WHY_SYNC);
+                crate::dlssfg::before_resize();
+                crate::slfg::resizing();
+            }
+            crate::hdr::show_color_space(&p.swap_chain, &mut p.color_space, format, scene.color_space, frame);
+        }
+        let color_space = p.color_space.output(format);
+        // Keep the input encoding independent of the output fallback. When
+        // PresentX omits it, infer it from the original target, as before.
+        let scene_color_space = if color_space != desired_color_space {
+            Some(scene.color_space.filter(|space| matches!(space, 0 | 1 | 12))
+                .unwrap_or(desired_color_space.0 as u32))
+        } else {
+            scene.color_space
+        };
+        // A direct copy is valid only when the source and actual output
+        // encodings agree. Otherwise compose into the current color space.
+        let whole = over.is_empty()
+            && scene.placement.is_whole(desc.Width, desc.Height)
+            && copy_compatible
+            && scene_color_space.filter(|space| matches!(space, 0 | 1 | 12))
+                .is_none_or(|space| space == color_space.0 as u32)
+            && own == (width, height)
+            && !crate::planes::exposure_active()
+            && crate::planes::aspect_viewport([width, height]).is_none();
+        if !whole && viewed.is_none() {
+            tracing::warn!(format = desc.Format.0, "present: the scene cannot be sampled for composition");
+            return None;
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        let laid: Vec<crate::dlssfg::Over> = over.iter()
+            .map(|plane| (plane.0, plane.1, plane.4.placement, plane.4.color_space))
+            .collect();
+        // The frame's colour without the interface (`crate::hudless`), consumed
+        // once per present and shared with the active frame generation path.
+        let hudless = crate::hudless::presented(&shown.texture);
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                scene.placement,
+                scene_color_space,
+                color_space,
+                read_now || !copy_compatible,
+                hudless.clone(),
+            )
         {
             p.meter.frame(p.hwnd);
             return Some(false);
@@ -13673,20 +13736,28 @@ impl Host {
             let mut air = 0;
             let slot = if late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
-                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                air = p.ahead.iter().filter(|(_, flown, ..)| *flown > finished).count() as u64;
+                p.ahead.iter().position(|(_, flown, ..)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
-                    p.ahead.push((list, 0));
+                    p.ahead.push((list, 0, None));
                     Some(p.ahead.len() - 1)
                 })
             } else {
                 None
             };
-            let copy = match slot {
-                Some(i) => &p.ahead[i].0,
-                None => &p.copy,
+            let (copy, composer) = match slot {
+                Some(i) => {
+                    let (copy, _, composer) = &mut p.ahead[i];
+                    (&*copy, composer)
+                }
+                None => (&p.copy, &mut p.composer),
             };
+            if !whole && composer.is_none() {
+                *composer = Some(crate::planes::Composer::new(&self.device).map_err(|error| {
+                    tracing::warn!(%error, "present: could not create the display composer");
+                }).ok()?);
+            }
             copy.reset();
             let list = &copy.list;
             // Its card time under its own name; it goes with the
@@ -13702,7 +13773,7 @@ impl Host {
             crate::barriers::record_textures(list, &read);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
-            let drawn = !whole || !over.is_empty();
+            let drawn = !whole;
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
@@ -13714,19 +13785,22 @@ impl Host {
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                let composed = !whole && match &over[..] {
-                    [(ui, viewed, _, _)] => crate::planes::record_composite(
-                        self, list, &back, [width, height], format, (texture, format), (&ui.texture, *viewed),
-                    ),
-                    _ => false,
+                let base = crate::planes::Plane {
+                    texture,
+                    format: viewed?,
+                    placement: scene.placement,
+                    color_space: scene_color_space,
                 };
+                let overlays: Vec<_> = over.iter().map(|plane| crate::planes::Plane {
+                    texture: &plane.0.texture,
+                    format: plane.1,
+                    placement: plane.4.placement,
+                    color_space: plane.4.color_space,
+                }).collect();
+                let composed = composer.as_mut()?.record(self, list, &back, [width, height], format, color_space, base, &overlays);
                 if !composed {
-                    if !whole {
-                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
-                    }
-                    for (plane, viewed, _, _) in &over {
-                        crate::planes::record(self, list, &back, [width, height], format, &plane.texture, *viewed, true);
-                    }
+                    copy.close();
+                    return None;
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -13869,7 +13943,6 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
-            crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -13921,7 +13994,9 @@ impl Host {
                 width,
                 height,
                 format,
+                color_space: crate::hdr::new_swap_chain(),
                 copy,
+                composer: None,
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
