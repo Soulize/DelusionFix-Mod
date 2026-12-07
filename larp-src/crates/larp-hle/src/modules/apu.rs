@@ -226,6 +226,7 @@ fn worker_count(streams: usize) -> usize {
 }
 
 fn apu_worker(inner: Arc<Inner>) {
+    super::placement::console_float_mode();
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{

@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
+mod convolution;
+mod fft;
+
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -264,6 +267,37 @@ impl ConvolutionState {
     }
 }
 
+// Keep DelusionFix's 512-sample implementation, and use the source port's
+// real FFT and AVX2/FMA partition accumulation for 1024-sample streams.
+enum DspConvolution {
+    Small(ConvolutionState),
+    Large(convolution::ConvolutionState),
+}
+
+impl DspConvolution {
+    fn from_desc(desc: &StreamDesc) -> Option<Self> {
+        match desc.frames as usize {
+            BLOCK_512 => ConvolutionState::from_desc(desc).map(Self::Small),
+            BLOCK_SIZE => convolution::ConvolutionState::from_desc(desc).map(Self::Large),
+            _ => None,
+        }
+    }
+
+    fn block(&self) -> usize {
+        match self {
+            Self::Small(_) => BLOCK_512,
+            Self::Large(_) => BLOCK_SIZE,
+        }
+    }
+
+    fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        match self {
+            Self::Small(conv) => conv.process(input, output, gains),
+            Self::Large(conv) => conv.process(input, output, gains),
+        }
+    }
+}
+
 struct DspPool {
     sched: Mutex<DspSched>,
     cv: Condvar,
@@ -311,6 +345,7 @@ impl DspPool {
 }
 
 fn dsp_worker(pool: Arc<DspPool>) {
+    super::placement::console_float_mode();
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{
@@ -437,7 +472,7 @@ struct StreamQueueState {
 
 struct StreamInner {
     status: Box<Status>,
-    convolution: Mutex<Option<ConvolutionState>>,
+    convolution: Mutex<Option<DspConvolution>>,
     state: Mutex<StreamQueueState>,
     idle_cv: Condvar,
 }
@@ -577,7 +612,7 @@ pub extern "system" fn XDspActivate(
         (Arc::clone(&dsp.pool), !dsp.workers.is_empty())
     };
     let convolution = if kind == CONVOLUTION && convolution_enabled() {
-        ConvolutionState::from_desc(desc)
+        DspConvolution::from_desc(desc)
     } else {
         None
     };
@@ -679,8 +714,8 @@ pub extern "system" fn XDspSubmitCommand(
                 if let Some(conv) = conv.as_mut() {
                     // SAFETY: mono convolution with a validated block size.
                     let (input, output) = unsafe {
-                        (std::slice::from_raw_parts(command.input, conv.block),
-                         std::slice::from_raw_parts_mut(command.output, conv.block))
+                        (std::slice::from_raw_parts(command.input, conv.block()),
+                         std::slice::from_raw_parts_mut(command.output, conv.block()))
                     };
                     conv.process(input, output, command.gains);
                 }
@@ -714,6 +749,18 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XDspDeactivate),
             hle_export!(XDspSubmitCommand),
         ],
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> StreamDesc {
+    StreamDesc {
+        kind,
+        options: 0,
+        frames,
+        channels,
+        ir_floats: ir.len() as u32,
+        ir: if ir.is_empty() { std::ptr::null() } else { ir.as_ptr() },
     }
 }
 
