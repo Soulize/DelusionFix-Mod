@@ -1,0 +1,96 @@
+name: Publish validated release
+
+on:
+  workflow_run:
+    workflows: [Windows validation]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-delusionfix
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Read release request
+        id: manifest
+        shell: pwsh
+        run: |
+          $manifest = '.github/release.md'
+          if (!(Test-Path -LiteralPath $manifest)) { exit 0 }
+          $changed = git diff --name-only HEAD^1 HEAD -- $manifest
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect release request' }
+          if (!$changed) { exit 0 }
+          $lines = Get-Content -LiteralPath $manifest
+          $tag = $lines[0].Trim()
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$') { throw "Invalid release tag: $tag" }
+          $lines | Select-Object -Skip 1 | Set-Content -Encoding utf8 release-notes.md
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          'publish=true' >> $env:GITHUB_OUTPUT
+      - uses: actions/download-artifact@v4
+        if: steps.manifest.outputs.publish == 'true'
+        with:
+          name: DelusionFix-${{ github.event.workflow_run.head_sha }}
+          path: dist
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Package validated binaries
+        if: steps.manifest.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($file in 'bin/larp.exe', 'LarpGpuFixer.exe', 'options.ini', 'series-s.cmd', 'series-x.cmd', 'configure.cmd') {
+            if (!(Test-Path -LiteralPath (Join-Path dist $file))) { throw "Missing package file: $file" }
+          }
+          if (!(Test-Path -LiteralPath 'dist/bin/shader-replace')) { throw 'Missing replacement shaders' }
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          Compress-Archive -Path 'dist/*' -DestinationPath 'release-assets/DelusionFix.zip'
+          $options = 'dist/options.ini'
+          $text = Get-Content -LiteralPath $options -Raw
+          if ($text -notmatch '(?m)^resolution\s*=\s*default\s*$') { throw 'Unexpected default resolution' }
+          $text = $text -replace '(?m)^resolution\s*=\s*default[^\S\r\n]*$', 'resolution = 1920x1080'
+          Set-Content -LiteralPath $options -Value $text -NoNewline -Encoding utf8
+          Compress-Archive -Path 'dist/*' -DestinationPath 'release-assets/DelusionFix8GB.zip'
+          Copy-Item -LiteralPath 'dist/LarpGpuFixer.exe' -Destination 'release-assets/LarpGpuFixer.exe'
+      - name: Publish release
+        if: steps.manifest.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.manifest.outputs.tag }}
+          VALIDATED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $assets = @(Get-ChildItem -LiteralPath release-assets -File)
+          $existing = gh release view $tag --repo $env:GITHUB_REPOSITORY --json targetCommitish,assets,isDraft 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --target $env:VALIDATED_SHA --title "DelusionFix-Mod $tag" --notes-file release-notes.md --draft
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create draft release' }
+            $existing = gh release view $tag --repo $env:GITHUB_REPOSITORY --json targetCommitish,assets,isDraft
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read draft release' }
+          }
+          $release = $existing | ConvertFrom-Json
+          if ($release.targetCommitish -ne $env:VALIDATED_SHA) { throw 'Release tag already belongs to another commit' }
+          foreach ($asset in $assets) {
+            if ($release.assets.name -notcontains $asset.Name) {
+              gh release upload $tag $asset.FullName --repo $env:GITHUB_REPOSITORY
+              if ($LASTEXITCODE -ne 0) { throw "Could not upload $($asset.Name)" }
+            }
+          }
+          if ($release.isDraft) {
+            gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false
+            if ($LASTEXITCODE -ne 0) { throw 'Could not publish release' }
+          }
