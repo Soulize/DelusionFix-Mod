@@ -67,7 +67,7 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
 2. Connect your DualSense or DualShock 4 via USB or Bluetooth and launch `series-s.cmd` or `series-x.cmd`.
 3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** when `LARP_PROMPTS=auto` detects a PlayStation controller.
-4. **PS5 effects** are on whenever a PlayStation controller is connected at start: the title's own **adaptive triggers** (L2/R2, as the PS5 build sets them), **light bar** colours, the **R2 vehicle notch** and the PS5 **rumble curve**. `LARP_DS_TRIGGERS=0` turns them off. **Haptics** (`LARP_DS_HAPTICS`) also need the pad on **USB**.
+4. **DualSense effects** activate automatically when a PlayStation pad connects, including after launch. Native adaptive triggers, dynamic light bar, R2 vehicle notch and PS5 rumble curve work over USB and Bluetooth. USB also supports the game's `PadHaptics` on the controller's channels 3–4 via WASAPI, with legacy rumble suppressed while audio haptics are active. Triggers and rumble are released on normal exit and supported termination paths. `LARP_DS_TRIGGERS=0` disables trigger hooks; `LARP_DS_HAPTICS=0` disables USB audio haptics.
 5. **Optional Customization** (in `Larp\bin\launch.ps1`):
    - `$env:LARP_DS_LIGHTBAR = 'FF0080'` (hex RGB color, or `'off'` to turn off the LED bar; set, it wins over the title's colours)
    - `$env:LARP_DS_TRIGGER_RUMBLE = 'wall'` (Xbox-style trigger rumble as a rigid wall instead of a vibration)

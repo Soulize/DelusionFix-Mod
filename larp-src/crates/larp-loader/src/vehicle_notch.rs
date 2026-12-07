@@ -22,7 +22,7 @@
 //! accelerate action; here it is the pad's right trigger after its dead zone
 //! (pad +0x4c), the trigger the notch is shown on.
 
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 /// The producer's call in its caller `0x140d1ab40`, and the producer.
 const CALL_SITE: usize = 0xd1_ab6a;
@@ -53,12 +53,21 @@ type SetKey = extern "system" fn(usize, u32);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static LOG: AtomicUsize = AtomicUsize::new(0);
+/// Whether a PlayStation pad is currently active (or forced on). When false,
+/// [`producer`] leaves the Xbox producer's output untouched.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The PS5's recorded throttle (its global 0xA97B390), as f32 bits; -1 at start.
 static RECORDED: AtomicU32 = AtomicU32::new(0xbf80_0000);
 /// The pad object (set by the effect hook), for its right trigger.
 static PAD: AtomicUsize = AtomicUsize::new(0);
 /// The last decision logged, to log changes only.
 static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Enables or disables the PS5 R2 notch at runtime (e.g. when a PlayStation
+/// pad connects or disconnects after startup).
+pub fn set_active(on: bool) {
+    ACTIVE.store(on, Ordering::Relaxed);
+}
 
 /// Records the pad object the title hands its effect handler.
 pub fn set_pad(pad: usize) {
@@ -113,8 +122,10 @@ fn at<T>(offset: usize) -> T {
 extern "system" fn producer(owner: usize, player: usize) -> u8 {
     let original: Producer = at(PRODUCER);
     let result = original(owner, player);
-    // SAFETY: called where the title calls its producer, with its arguments.
-    unsafe { notch(owner, player) };
+    if ACTIVE.load(Ordering::Relaxed) {
+        // SAFETY: called where the title calls its producer, with its arguments.
+        unsafe { notch(owner, player) };
+    }
     result
 }
 
@@ -221,7 +232,7 @@ unsafe fn notch(owner: usize, player: usize) {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
-pub unsafe fn install(base: usize, size: usize, log: bool) {
+pub unsafe fn install(base: usize, size: usize, log: bool, active: bool) {
     use windows_sys::Win32::System::Memory::{
         PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
     };
@@ -242,6 +253,7 @@ pub unsafe fn install(base: usize, size: usize, log: bool) {
         }
         BASE.store(base, Ordering::Relaxed);
         LOG.store(log as usize, Ordering::Relaxed);
+        ACTIVE.store(active, Ordering::Relaxed);
         let page = match crate::tls::near(base, size) {
             Ok(p) => p,
             Err(e) => {
@@ -264,9 +276,13 @@ pub unsafe fn install(base: usize, size: usize, log: bool) {
         std::ptr::write_unaligned(site.add(1) as *mut i32, rel);
         VirtualProtect(site as _, 5, old, &mut old);
     }
-    tracing::info!(
-        "R2 notch: the PS5 vehicle block runs after the title's vehicle trigger producer"
-    );
+    if active {
+        tracing::info!(
+            "R2 notch: the PS5 vehicle block runs after the title's vehicle trigger producer"
+        );
+    } else {
+        tracing::debug!("R2 notch: hook placed in standby until a PlayStation pad connects");
+    }
 }
 
 #[cfg(test)]
