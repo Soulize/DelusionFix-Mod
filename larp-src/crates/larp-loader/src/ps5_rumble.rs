@@ -17,7 +17,7 @@
 //! the PS5 does and hands the result to the title's two-motor emitter
 //! (`0x140c16170`), as the Xbox emitter does with its own split.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The single-strength emitter's table entry and the emitter in it.
 const SLOT: usize = 0x619_4e18;
@@ -26,9 +26,19 @@ const SINGLE: usize = 0x41c_5e30;
 const DUAL: usize = 0xc1_6170;
 const DUAL_TABLE: usize = 0x65b_4c68;
 
+type Single = extern "system" fn(*const u8, usize, usize);
 type Dual = extern "system" fn(*mut u8, usize, usize);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Whether the PS5 split curve is currently active. When false, [`single`]
+/// delegates to the original Xbox emitter unchanged.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables the PS5 rumble curve at runtime (e.g. when a
+/// PlayStation pad connects or disconnects after startup).
+pub fn set_active(on: bool) {
+    ACTIVE.store(on, Ordering::Relaxed);
+}
 
 /// The PS5's split of strength `x`: (large motor, target 0; small motor,
 /// target 1). Levels above 1 are full.
@@ -50,10 +60,16 @@ pub(crate) fn split(x: f32) -> (f32, f32) {
 }
 
 extern "system" fn single(this: *const u8, arg: usize, sink: usize) {
+    let base = BASE.load(Ordering::Relaxed);
+    if !ACTIVE.load(Ordering::Relaxed) {
+        // SAFETY: the original Xbox single-strength emitter from `SLOT`.
+        let original: Single = unsafe { std::mem::transmute(base + SINGLE) };
+        original(this, arg, sink);
+        return;
+    }
     if sink == 0 || this.is_null() {
         return;
     }
-    let base = BASE.load(Ordering::Relaxed);
     // SAFETY: `this` is the title's single-strength emitter object (strength
     // at +0x10, its id at +8, as the Xbox emitter reads them); the object
     // built here is what the Xbox emitter builds for the two-motor emitter.
@@ -75,7 +91,7 @@ extern "system" fn single(this: *const u8, arg: usize, sink: usize) {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
-pub unsafe fn install(base: usize, size: usize) {
+pub unsafe fn install(base: usize, size: usize, active: bool) {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     if SLOT + 8 > size {
         return;
@@ -90,6 +106,7 @@ pub unsafe fn install(base: usize, size: usize) {
             return;
         }
         BASE.store(base, Ordering::Relaxed);
+        ACTIVE.store(active, Ordering::Relaxed);
         let mut old = 0;
         if VirtualProtect(at as *const _, 8, PAGE_READWRITE, &mut old) == 0 {
             tracing::warn!("PS5 rumble curve: not installed, the table would not become writable");
@@ -98,9 +115,13 @@ pub unsafe fn install(base: usize, size: usize) {
         *at = single as *const () as usize;
         VirtualProtect(at as *const _, 8, old, &mut old);
     }
-    tracing::info!(
-        "PS5 rumble curve: single-strength rumble is split between the motors as on the PS5"
-    );
+    if active {
+        tracing::info!(
+            "PS5 rumble curve: single-strength rumble is split between the motors as on the PS5"
+        );
+    } else {
+        tracing::debug!("PS5 rumble curve: hook placed in standby until a PlayStation pad connects");
+    }
 }
 
 #[cfg(test)]
