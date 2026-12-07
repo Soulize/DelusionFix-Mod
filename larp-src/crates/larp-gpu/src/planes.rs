@@ -727,6 +727,8 @@ mod tests {
             .expect("present compositor vertex shader");
         crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))
             .expect("present compositor pixel shader");
+        crate::host::compile(SOURCE, s!("texel_fg"), s!("ps_5_1"))
+            .expect("present compositor HUDless and UI alpha outputs");
     }
 
     #[test]

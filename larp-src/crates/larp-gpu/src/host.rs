@@ -13595,6 +13595,7 @@ impl Meter {
             crate::copyslab::report();
             crate::heaps::ahead_report();
             crate::drivercache::second();
+            if crate::dlssfg::parallel_asked() { crate::slfg::line(frames as f64); }
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -14011,7 +14012,7 @@ impl Host {
             let mut prepare = |fences: [u64; 2]| {
                 if parallel && streamline {
                     inputs = crate::dlssfg::for_parallel_streamline(
-                        parallel_inputs.take(), crate::dlssfg::asked_count() != 0 && reflex_frame != 0,
+                        parallel_inputs.take(), reflex_frame, crate::dlssfg::asked_count() != 0 && reflex_frame != 0,
                     );
                     produced = fences;
                     produced[crate::queues::COMPUTE] = inputs.as_ref().map_or(0, |i| i.compute_fence);
@@ -14062,7 +14063,7 @@ impl Host {
                             }
                         }
                     }
-                    crate::slfg::after_present(&p.swap_chain, result.is_ok(), completion);
+                    crate::slfg::after_present(&p.swap_chain, result.is_ok(), completion, elapsed);
                 }
                 if result.is_ok() && streamline { attempt.0 = false; }
                 // Skodar: what Streamline's swap chain made of the present.

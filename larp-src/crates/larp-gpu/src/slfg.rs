@@ -126,6 +126,7 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_get_state: Option<abi::SlReflexGetState>,
     reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
@@ -492,6 +493,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         dlssg_set_options: f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions),
         dlssg_get_state: f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState),
         reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
+        reflex_get_state: f!(abi::FEATURE_REFLEX, c"slReflexGetState", abi::SlReflexGetState),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
     };
@@ -716,6 +718,11 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static PRESENT_MAX_US: AtomicU64 = AtomicU64::new(0);
+static SDK_INPUT_FENCES: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_INPUT_FENCES: AtomicU64 = AtomicU64::new(0);
+static LAST_REFLEX_REPORT: AtomicU64 = AtomicU64::new(0);
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
@@ -872,11 +879,14 @@ unsafe extern "C" fn present_error(error: *const i32) {
 }
 
 /// After the present: what DLSS-G says it showed.
-pub(crate) fn after_present(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3, success: bool, completion: Option<(ID3D12Fence, u64)>) {
+pub(crate) fn after_present(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3, success: bool, completion: Option<(ID3D12Fence, u64)>, elapsed: std::time::Duration) {
     if !live() {
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
+    let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+    PRESENT_US.fetch_add(us, Relaxed);
+    PRESENT_MAX_US.fetch_max(us, Relaxed);
+    let get_state = FUNCTIONS.get().and_then(|f| f.dlssg_get_state);
     let (on, pending) = {
         let mut held = STATE.lock().unwrap_or_else(|e| e.into_inner());
         held.as_mut().map_or((false, None), |s| (s.on, s.parallel_pending.take()))
@@ -886,13 +896,18 @@ pub(crate) fn after_present(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISw
     // The SDK state and completion token describe this call, even when the
     // number of displayed frames did not advance.
     let code = if success && on {
-        unsafe { get_state(&viewport, &mut state, std::ptr::null()) }
+        get_state.map_or(-1, |get| unsafe { get(&viewport, &mut state, std::ptr::null()) })
     } else { -1 };
     if let Some(resources) = pending {
         let sdk = if code == 0 && state.last_present_inputs_processing_completion_fence_value != 0 {
             unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) }
                 .map(|f| (f.clone(), state.last_present_inputs_processing_completion_fence_value))
         } else { None };
+        if sdk.is_some() {
+            SDK_INPUT_FENCES.fetch_add(1, Relaxed);
+        } else {
+            FALLBACK_INPUT_FENCES.fetch_add(1, Relaxed);
+        }
         let (fence, value) = sdk.or(completion)
             .expect("parallel Streamline presentation has a completion fence");
         let mut held = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -997,22 +1012,98 @@ pub(crate) fn status() -> Option<String> {
     })
 }
 
-/// A line for the frame-rate report.
-#[allow(dead_code)]
+fn reflex_gpu_times(reports: &[abi::ReflexReport], after: u64) -> Option<(u64, usize, f64, f64)> {
+    let mut completed: Vec<_> = reports.iter().filter(|report| {
+        report.frame_id > after
+            && report.gpu_render_start_time != 0
+            && report.gpu_render_end_time > report.gpu_render_start_time
+            && report.gpu_active_render_time_us != 0
+            && report.gpu_frame_time_us != 0
+    }).collect();
+    completed.sort_unstable_by_key(|report| report.frame_id);
+    completed.dedup_by_key(|report| report.frame_id);
+    let latest = completed.last()?.frame_id;
+    let samples = completed.len();
+    let active_us: u64 = completed.iter().map(|report| u64::from(report.gpu_active_render_time_us)).sum();
+    let frame_us: u64 = completed.iter().map(|report| u64::from(report.gpu_frame_time_us)).sum();
+    Some((latest, samples, active_us as f64 / samples as f64 / 1e3, frame_us as f64 / samples as f64 / 1e3))
+}
+
+/// Called once by the ordinary five-second frame-rate report, including
+/// release builds. Reflex's latest completed samples have their own count;
+/// they need not cover every frame since the previous report.
 pub(crate) fn line(frames: f64) {
-    if !live() {
-        return;
-    }
     let presents = PRESENTS.swap(0, Relaxed);
     if presents == 0 {
         return;
     }
-    tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+    let tagged = TAGGED.swap(0, Relaxed);
+    let untagged = UNTAGGED.swap(0, Relaxed);
+    let shown = SHOWN.swap(0, Relaxed);
+    let present_us = PRESENT_US.swap(0, Relaxed);
+    let present_max_us = PRESENT_MAX_US.swap(0, Relaxed);
+    let sdk_fences = SDK_INPUT_FENCES.swap(0, Relaxed);
+    let fallback_fences = FALLBACK_INPUT_FENCES.swap(0, Relaxed);
+    let retained = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.parallel_retained.len());
+    tracing::info!(
+        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {tagged} tagged, {untagged} without inputs, {shown} frames shown by DLSS-G, status {:#x}; \
+         Present CPU {:.2} ms on average, {:.2} ms the longest; input fences {sdk_fences} SDK, {fallback_fences} presenting-queue fallback, {retained} retained input sets",
         presents as f64 / frames.max(1.0),
-        TAGGED.swap(0, Relaxed),
-        UNTAGGED.swap(0, Relaxed),
-        SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
+        present_us as f64 / presents as f64 / 1e3,
+        present_max_us as f64 / 1e3,
     );
+    let Some(get) = FUNCTIONS.get().and_then(|functions| functions.reflex_get_state) else {
+        tracing::info!("  Streamline Reflex GPU timings unavailable: slReflexGetState is unavailable");
+        return;
+    };
+    let mut state = abi::ReflexState::default();
+    // SAFETY: the SDK fills the initialized state and its report arrays.
+    let code = unsafe { get(&mut state) };
+    if code != 0 || !state.latency_report_available {
+        tracing::info!("  Streamline Reflex GPU timings unavailable: result {code}, latency reports available {}", state.latency_report_available);
+        return;
+    }
+    let Some((latest, samples, active_ms, frame_ms)) = reflex_gpu_times(&state.frame_report, LAST_REFLEX_REPORT.load(Relaxed)) else {
+        tracing::info!("  Streamline Reflex GPU timings unavailable: no new completed reports with GPU timing data");
+        return;
+    };
+    LAST_REFLEX_REPORT.store(latest, Relaxed);
+    tracing::info!(
+        "  Streamline Reflex GPU timings over {samples} new completed frame reports: GPU active render {active_ms:.2} ms/frame, GPU frame {frame_ms:.2} ms/frame (averages)"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflex_gpu_times_use_only_new_complete_nonzero_reports() {
+        let report = |frame_id, active_us, frame_us| abi::ReflexReport {
+            frame_id,
+            gpu_render_start_time: 1_000,
+            gpu_render_end_time: 20_000,
+            gpu_active_render_time_us: active_us,
+            gpu_frame_time_us: frame_us,
+            ..Default::default()
+        };
+        let completed = report(4, 6_000, 10_000);
+        let reports = [
+            completed,
+            report(3, 4_000, 8_000),
+            completed,
+            report(2, 1_000, 2_000),
+            report(5, 0, 10_000),
+            report(6, 6_000, 0),
+            abi::ReflexReport { gpu_render_end_time: 0, ..report(7, 6_000, 10_000) },
+            abi::ReflexReport { gpu_render_start_time: 0, ..report(8, 6_000, 10_000) },
+            abi::ReflexReport { gpu_render_end_time: 999, ..report(9, 6_000, 10_000) },
+            report(0, 6_000, 10_000),
+        ];
+        assert_eq!(reflex_gpu_times(&reports, 2), Some((4, 2, 5.0, 9.0)));
+        assert_eq!(reflex_gpu_times(&reports, 4), None, "old samples and unavailable fields must not look like zero GPU time");
+        assert_eq!(reflex_gpu_times(&[report(5, 6_000, 10_000)], 4), Some((5, 1, 6.0, 10.0)));
+        assert_eq!(reflex_gpu_times(&[], 0), None);
+    }
 }

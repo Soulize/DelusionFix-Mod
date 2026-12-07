@@ -879,6 +879,7 @@ pub(crate) fn take_parallel_inputs() -> Option<Inputs> {
 
 pub(crate) fn reset_streamline_history() {
     *held(&SL_EARLIER) = None;
+    *held(&SL_PARALLEL_EARLIER) = None;
 }
 
 /// The title's camera as DLSS Ray Reconstruction takes it (`crate::dlss`),
@@ -2553,7 +2554,8 @@ pub(crate) struct ForStreamline {
     /// motion left to the motion vectors, as Darner does).
     pub camera: bool,
     view: View,
-    earlier: View,
+    clip_to_prev: [[f32; 4]; 4],
+    prev_to_clip: [[f32; 4]; 4],
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     reset: bool,
@@ -2566,6 +2568,109 @@ pub(crate) struct ForStreamline {
 /// The view of the last frame given to Streamline, and whether it was the
 /// title's camera.
 static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
+static SL_PARALLEL_EARLIER: Mutex<Option<(u64, View)>> = Mutex::new(None);
+
+fn streamline_clip_matrices(
+    view: &View,
+    frame: u64,
+    earlier: Option<(u64, View)>,
+    reset: bool,
+) -> ([[f32; 4]; 4], [[f32; 4]; 4], bool) {
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    if let Some((_, earlier)) = earlier.filter(|(previous, _)| !reset && previous.checked_add(1) == Some(frame)) {
+        let to_prev = single(&view.clip_to_clip_of(&earlier));
+        let from_prev = single(&earlier.clip_to_clip_of(view));
+        if to_prev.iter().chain(&from_prev).flatten().all(|v| v.is_finite()) {
+            return (to_prev, from_prev, false);
+        }
+    }
+    (identity, identity, true)
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_clip_matrices_track_camera_motion_and_reset() {
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let mut camera = Camera {
+        matrix: single(&identity),
+        near: 1.0,
+        far: 100.0,
+        fov_degrees: 90.0,
+        aspect: 2.0,
+    };
+    let earlier = View::of_parts(&camera, [1.0, 100.0], std::f32::consts::FRAC_PI_2, true).unwrap();
+    camera.matrix[3][0] = 4.0;
+    let current = View::of_parts(&camera, [1.0, 100.0], std::f32::consts::FRAC_PI_2, true).unwrap();
+    let (to_prev, from_prev, reset) = streamline_clip_matrices(&current, 41, Some((40, earlier)), false);
+    assert!(!reset);
+    assert_ne!(to_prev, single(&identity));
+    let to_double = |m: [[f32; 4]; 4]| m.map(|row| row.map(f64::from));
+    let in_previous_clip = mul(&current.to_clip, &to_double(to_prev));
+    let point = [0.0, 0.0, -10.0, 1.0];
+    let projected = [0, 1, 2, 3].map(|column| {
+        (0..4).map(|row| point[row] * in_previous_clip[row][column]).sum::<f64>()
+    });
+    assert!((projected[0] / projected[3] - 0.2).abs() < 1e-6);
+    let round_trip = mul(&to_double(to_prev), &to_double(from_prev));
+    for (i, row) in round_trip.iter().enumerate() {
+        for (j, value) in row.iter().enumerate() {
+            assert!((value - f64::from(i == j)).abs() < 1e-6);
+        }
+    }
+    for (frame, previous, explicit_reset) in [
+        (41, None, false),
+        (41, Some((40, earlier)), true),
+        (42, Some((40, earlier)), false),
+        (0, Some((u64::MAX, earlier)), false),
+    ] {
+        let (to_prev, from_prev, reset) = streamline_clip_matrices(&current, frame, previous, explicit_reset);
+        assert!(reset);
+        assert_eq!(to_prev, single(&identity));
+        assert_eq!(from_prev, single(&identity));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn camera_projection_supports_finite_and_infinite_far_planes() {
+    let mut camera = Camera {
+        matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        near: 0.2,
+        far: 900.0,
+        fov_degrees: 60.0,
+        aspect: 2560.0 / 1080.0,
+    };
+    let fov = camera.fov_degrees.to_radians();
+    for far in [900.0, f32::INFINITY, f32::MAX] {
+        camera.far = far;
+        for inverted in [false, true] {
+            let planes = if inverted { [far, camera.near] } else { [camera.near, far] };
+            let view = View::of_parts(&camera, planes, fov, inverted).unwrap();
+            let m = single(&view.to_clip);
+            let depth = |distance: f32| -m[2][2] + m[3][2] / distance;
+            let near_depth = if inverted { 1.0 } else { 0.0 };
+            assert!((depth(camera.near) - near_depth).abs() < 1e-6);
+            assert!((depth(far) - (1.0 - near_depth)).abs() < 1e-6);
+            assert!((m[1][1] / m[0][0] - camera.aspect).abs() < 1e-6);
+            assert!(view.far.is_finite());
+            let to_double = |m: [[f32; 4]; 4]| m.map(|row| row.map(f64::from));
+            let round_trip = mul(&to_double(m), &to_double(single(&view.from_clip)));
+            for (i, row) in round_trip.iter().enumerate() {
+                for (j, value) in row.iter().enumerate() {
+                    assert!((value - f64::from(i == j)).abs() < 1e-6);
+                }
+            }
+        }
+    }
+    camera.far = f32::INFINITY;
+    assert!(View::of_parts(&camera, [camera.near, 900.0], fov, true).is_none());
+    camera.far = 900.0;
+    assert!(View::of_parts(&camera, [camera.near, f32::INFINITY], fov, true).is_none());
+    for planes in [[f32::NAN, 900.0], [0.2, f32::NAN], [0.2, 0.2], [0.0, 900.0]] {
+        assert!(View::of_parts(&camera, planes, fov, true).is_none());
+    }
+    assert!(View::of_parts(&camera, [camera.near, camera.far], f32::INFINITY, true).is_none());
+}
 
 impl View {
     /// No camera record: the camera at the origin looking down its negative
@@ -2605,18 +2710,19 @@ impl View {
 /// camera.
 pub(crate) fn for_streamline() -> Option<ForStreamline> {
     let inputs = held(&SUBMITTED).take();
-    streamline_inputs(inputs, false)
+    streamline_inputs(inputs, None)
 }
 
-pub(crate) fn for_parallel_streamline(inputs: Option<Inputs>, enabled: bool) -> Option<ForStreamline> {
+pub(crate) fn for_parallel_streamline(inputs: Option<Inputs>, frame: u64, enabled: bool) -> Option<ForStreamline> {
     if !enabled {
         reset_streamline_history();
         return None;
     }
-    streamline_inputs(inputs, true)
+    streamline_inputs(inputs, Some(frame))
 }
 
-fn streamline_inputs(inputs: Option<Inputs>, parallel: bool) -> Option<ForStreamline> {
+fn streamline_inputs(inputs: Option<Inputs>, parallel_frame: Option<u64>) -> Option<ForStreamline> {
+    let parallel = parallel_frame.is_some();
     let Some(inputs) = inputs else {
         if parallel { reset_streamline_history(); }
         return None;
@@ -2625,14 +2731,23 @@ fn streamline_inputs(inputs: Option<Inputs>, parallel: bool) -> Option<ForStream
     let camera = recorded.is_some();
     let Some(view) = recorded.or_else(|| if parallel { None } else { View::projection_only(&inputs) }) else {
         NO_CAMERA.fetch_add(1, Relaxed);
-        *held(&SL_EARLIER) = None;
+        reset_streamline_history();
         return None;
     };
-    let mut earlier_slot = held(&SL_EARLIER);
-    // A change between the title's camera and none starts anew.
-    let earlier = earlier_slot.filter(|(_, was)| *was == camera && (!parallel || !inputs.reset)).map(|(v, _)| v);
-    *earlier_slot = Some((view, camera));
-    drop(earlier_slot);
+    let (clip_to_prev, prev_to_clip, reset) = if let Some(frame) = parallel_frame {
+        let mut earlier = held(&SL_PARALLEL_EARLIER);
+        let matrices = streamline_clip_matrices(&view, frame, *earlier, inputs.reset);
+        // before_present/after_present clear this on a rejected or failed frame.
+        *earlier = Some((frame, view));
+        matrices
+    } else {
+        let mut earlier_slot = held(&SL_EARLIER);
+        let earlier = earlier_slot.filter(|(_, was)| *was == camera).map(|(v, _)| v);
+        *earlier_slot = Some((view, camera));
+        let previous = earlier.unwrap_or(view);
+        (single(&view.clip_to_clip_of(&previous)), single(&previous.clip_to_clip_of(&view)),
+            inputs.reset || earlier.is_none())
+    };
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         compute_fence: inputs.compute_fence,
@@ -2642,10 +2757,11 @@ fn streamline_inputs(inputs: Option<Inputs>, parallel: bool) -> Option<ForStream
         vectors_size: inputs.vectors_size,
         camera,
         view,
-        earlier: earlier.unwrap_or(view),
+        clip_to_prev,
+        prev_to_clip,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset || earlier.is_none(),
+        reset,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
@@ -2668,8 +2784,8 @@ impl ForStreamline {
             camera_view_to_clip: single(&self.view.to_clip),
             clip_to_camera_view: single(&self.view.from_clip),
             clip_to_lens_clip: identity,
-            clip_to_prev_clip: single(&self.view.clip_to_clip_of(&self.earlier)),
-            prev_clip_to_clip: single(&self.earlier.clip_to_clip_of(&self.view)),
+            clip_to_prev_clip: self.clip_to_prev,
+            prev_clip_to_clip: self.prev_to_clip,
             jitter_offset: self.jitter,
             mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i].max(1) as f32),
             camera_pinhole_offset: [0.0, 0.0],
