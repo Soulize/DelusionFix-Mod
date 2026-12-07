@@ -69,6 +69,9 @@ macro_rules! once {
 /// frame generator ([`crate::skodar`] loads Streamline itself, and only one
 /// of them may).
 pub fn backend_streamline() -> bool {
+    if crate::dlssfg::parallel_asked() {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         if crate::dlssfg::skodar_asked() {
@@ -836,6 +839,10 @@ pub(crate) fn generating() -> u32 {
 }
 
 /// For the layer's menu: what Streamline does, or why it does not.
+pub(crate) fn most() -> u32 {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(3, |s| if s.most == 0 { 3 } else { s.most })
+}
+
 pub(crate) fn status() -> Option<String> {
     if !backend_streamline() {
         return None;
@@ -847,9 +854,10 @@ pub(crate) fn status() -> Option<String> {
         return Some("Streamline: not in (see the log).".to_owned());
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let name = if crate::dlssfg::parallel_asked() { "Parallel Streamline" } else { "DLSS-G through Streamline" };
     Some(match state.as_ref() {
-        Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
-        _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
+        Some(s) if s.on => format!("{name}: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
+        _ => format!("{name}: off (on at the next frame with the upscaler's inputs)."),
     })
 }
 

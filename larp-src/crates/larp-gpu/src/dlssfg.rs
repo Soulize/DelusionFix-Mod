@@ -143,14 +143,16 @@ pub enum Generator {
     /// frames itself. Chosen at the start (Streamline goes in before the
     /// host device); only where it was asked for, never the default.
     Skodar,
+    /// DLSS-G on an independent Streamline presenting queue.
+    ParallelStreamline,
 }
 
 /// How many generators there are ([`Generator::ALL`]).
-const GENERATORS: usize = 5;
+const GENERATORS: usize = 6;
 
 impl Generator {
     const ALL: [Generator; GENERATORS] =
-        [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::Skodar];
+        [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::Skodar, Generator::ParallelStreamline];
 
     fn index(self) -> usize {
         self as usize
@@ -163,6 +165,7 @@ impl Generator {
             Generator::Mvfg => "MVFG",
             Generator::Ditto => "DittoSR",
             Generator::Skodar => "Skodar",
+            Generator::ParallelStreamline => "Parallel Streamline",
         }
     }
 
@@ -205,6 +208,9 @@ const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport recor
 /// found it (the driver says its most once the swap chain is made, and the
 /// swap chain's proxy may fail after).
 fn found(generator: Generator) -> Option<Result<u32, String>> {
+    if generator == Generator::ParallelStreamline {
+        return Some(available_parallel());
+    }
     let found = OFFERED[generator.index()].get().cloned();
     match found {
         Some(Ok(_)) if generator == Generator::Skodar => Some(available_skodar()),
@@ -237,6 +243,7 @@ fn chosen() -> Generator {
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
         5 => Generator::Skodar,
+        6 => Generator::ParallelStreamline,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
@@ -272,25 +279,33 @@ pub fn ask(count: u32) -> u32 {
 /// thread at any time; taken at the title's next present. Skodar only
 /// generates where it was asked for when the host device was made.
 pub fn ask_generator(which: Option<u32>) {
-    let requested = which.filter(|n| (1..=5).contains(n)).unwrap_or(0);
-    if SKODAR_AT_START.get().is_some_and(|&active| active != (requested == 5)) {
-        tracing::info!("frame generation: switching to or from Skodar takes effect at the next start");
+    let requested = which.filter(|n| (1..=6).contains(n)).unwrap_or(0);
+    if STREAMLINE_AT_START.get().is_some_and(|&active| active != startup_mode(requested)) {
+        tracing::info!("frame generation: changing the Streamline integration takes effect at the next start");
         return;
     }
     ASKED_GENERATOR.store(requested, Relaxed);
 }
 
-static SKODAR_AT_START: OnceLock<bool> = OnceLock::new();
+static STREAMLINE_AT_START: OnceLock<u32> = OnceLock::new();
+
+fn startup_mode(generator: u32) -> u32 {
+    match generator { 5 | 6 => generator, _ => 0 }
+}
 
 /// Freeze the Streamline integration before the device and swap chain are made.
 pub(crate) fn select_skodar_at_start() -> bool {
-    *SKODAR_AT_START.get_or_init(skodar_asked)
+    *STREAMLINE_AT_START.get_or_init(|| startup_mode(ASKED_GENERATOR.load(Relaxed))) == 5
 }
 
 /// Skodar is the generator asked for. Its selection is frozen when the
 /// host starts, when the other Streamline backend stays off.
 pub(crate) fn skodar_asked() -> bool {
     ASKED_GENERATOR.load(Relaxed) == 5
+}
+
+pub(crate) fn parallel_asked() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 6
 }
 
 /// The swap chain's back buffers: three with Skodar where Streamline is in,
@@ -328,6 +343,7 @@ pub fn status() -> String {
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
+            Generator::ParallelStreamline => crate::slfg::status().unwrap_or_else(|| "Parallel Streamline unavailable".to_owned()),
             Generator::Skodar => {
                 let each = count.min(crate::skodar::generating().max(1));
                 format!(
@@ -362,11 +378,13 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
-    let most = match OFFERED[generator.index()].get() {
+    let most = if generator == Generator::ParallelStreamline {
+        available_parallel().unwrap_or(0)
+    } else { match OFFERED[generator.index()].get() {
         Some(Ok(_)) if generator == Generator::Skodar => available_skodar().unwrap_or(0),
         Some(Ok(most)) => *most,
         _ => 0,
-    };
+    }};
     let count = if GAVE_UP[generator.index()].get().is_none() { asked().min(most) } else { 0 };
     (generator, count)
 }
@@ -427,6 +445,7 @@ pub fn prepare() -> Vec<String> {
                 Generator::Mvfg => available_mvfg(),
                 Generator::Ditto => available_ditto(),
                 Generator::Skodar => available_skodar(),
+                Generator::ParallelStreamline => available_parallel(),
             })
             .clone();
         let name = generator.name();
@@ -437,7 +456,7 @@ pub fn prepare() -> Vec<String> {
                 match generator {
                     Generator::Dlss | Generator::Mvfg | Generator::Ditto => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
-                    Generator::Skodar => "; frames shown by Streamline's swap chain".to_owned(),
+                    Generator::Skodar | Generator::ParallelStreamline => "; frames shown by Streamline's swap chain".to_owned(),
                 }
             ),
             Err(why) => format!("frame generation by {name} not there: {why}"),
@@ -531,6 +550,13 @@ fn available_ditto() -> Result<u32, String> {
 /// come from the upscaler dispatch alone.
 fn available_skodar() -> Result<u32, String> {
     crate::skodar::offered().map(|most| most.clamp(1, MOST_GENERATED))
+}
+
+fn available_parallel() -> Result<u32, String> {
+    if !parallel_asked() || !crate::slfg::ready() {
+        return Err("select Parallel Streamline before starting with supported Streamline files".to_owned());
+    }
+    Ok(crate::slfg::most().clamp(1, MOST_GENERATED))
 }
 
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
@@ -1474,7 +1500,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
             }
         },
         // Streamline makes Skodar's own ([`present_skodar`]); never here.
-        Generator::Skodar => None,
+        Generator::Skodar | Generator::ParallelStreamline => None,
     };
     memory("right after the frame generation feature is made");
     let of = of?;
@@ -1817,6 +1843,9 @@ pub(crate) fn present(
     if target.0 == Generator::Skodar {
         return present_skodar(window, plain, target.1);
     }
+    if target.0 == Generator::ParallelStreamline {
+        return false; // Its proxy handles generation; native fallback shows the base frame.
+    }
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;
@@ -1894,7 +1923,7 @@ pub(crate) fn present(
         picture,
         render: inputs.render,
         flags: match generator {
-            Generator::Dlss | Generator::Mvfg | Generator::Skodar => 0,
+            Generator::Dlss | Generator::Mvfg | Generator::Skodar | Generator::ParallelStreamline => 0,
             Generator::Fsr | Generator::Ditto => {
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, input_color_space)
             }
@@ -1913,7 +1942,7 @@ pub(crate) fn present(
     // steps below the created ceiling reuse the existing context without
     // destroying and recreating it.
     let feature_fits = |f: &Feature| match wanted.generator {
-        Generator::Dlss | Generator::Skodar => f.made_for == wanted,
+        Generator::Dlss | Generator::Skodar | Generator::ParallelStreamline => f.made_for == wanted,
         Generator::Fsr | Generator::Ditto | Generator::Mvfg => {
             f.made_for.generator == wanted.generator
                 && f.made_for.picture == wanted.picture
@@ -2443,7 +2472,7 @@ pub(crate) fn report(frames: f64) {
     }
     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
-    let [dlss, fsr, mvfg, ditto, skodar] = Generator::ALL.map(|g| g.index());
+    let [dlss, fsr, mvfg, ditto, skodar, _parallel] = Generator::ALL.map(|g| g.index());
     for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto)] {
         tracing::debug!(
             "  frame generation by {name}: per second {:.1} frames generated; per frame of the title {:.2} failed; \
