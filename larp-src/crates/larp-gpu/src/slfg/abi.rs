@@ -75,6 +75,7 @@ pub const BUFFER_SCALING_INPUT_COLOR: u32 = 3;
 pub const BUFFER_SCALING_OUTPUT_COLOR: u32 = 4;
 pub const BUFFER_EXPOSURE: u32 = 13;
 pub const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
+pub const BUFFER_UI_ALPHA: u32 = 69;
 pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
 
 // `sl::ResourceType` (a char).

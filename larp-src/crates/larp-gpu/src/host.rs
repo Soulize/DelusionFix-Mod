@@ -13906,6 +13906,7 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
+            let mut targets = None;
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 let base = crate::planes::Plane {
@@ -13920,7 +13921,16 @@ impl Host {
                     placement: plane.4.placement,
                     color_space: plane.4.color_space,
                 }).collect();
-                let composed = composer.as_mut()?.record(self, list, &back, [width, height], format, color_space, base, &overlays);
+                if parallel && streamline && crate::dlssfg::asked_count() != 0 && overlays.len() == 1 {
+                    targets = crate::slfg::parallel_targets([width, height], format);
+                }
+                let composer = composer.as_mut()?;
+                let mut composed = targets.as_ref().is_some_and(|t| composer.record_mrt(self, list, &back, [width, height], format, color_space, base, &overlays, Some(t)));
+                if !composed {
+                    targets = None;
+                    composed = composer.record(self, list, &back, [width, height], format, color_space, base, &overlays);
+                }
+                if let Some(t) = &targets { copy.hold(Box::new(t.clone())); }
                 if !composed {
                     copy.close();
                     return None;
@@ -13989,11 +13999,14 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
-                let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(reflex_frame, [width, height], inputs.take());
+                    crate::slfg::before_present(reflex_frame, [width, height], inputs.take(), targets.take());
                 }
+                if parallel { crate::reflex::parallel_present_begin(reflex_frame); }
+                let called = std::time::Instant::now();
                 let result = p.swap_chain.Present(0, present_flags());
+                let elapsed = called.elapsed();
+                if parallel { crate::reflex::parallel_present_end(reflex_frame); }
                 presented(result);
                 if streamline && (result.is_ok() || parallel) {
                     let completion = parallel.then(|| self.streamline_completion_fence());
@@ -14010,7 +14023,7 @@ impl Host {
                 // Skodar: what Streamline's swap chain made of the present.
                 crate::dlssfg::skodar_presented(&p.swap_chain, result.is_ok());
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, elapsed);
                 }
             }
             p.meter.frame(p.hwnd);
